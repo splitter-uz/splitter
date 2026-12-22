@@ -362,11 +362,11 @@ function onExposeChange() {
   const k = $("#expose").value, swarm = CLUSTER.mode === "swarm";
   $("#expose-nodeport").classList.toggle("hidden", k !== "nodeport");
   $("#expose-lbip").classList.toggle("hidden", k !== "loadbalancer");
-  $("#node_port").placeholder = swarm ? "automatic" : "automatic (30000-32767)";
+  $("#node_port").placeholder = swarm ? "same as the listen port" : "automatic (30000-32767)";
   $("#expose-note").textContent = {
     internal: "Reachable only from inside the cluster, by service name.",
     nodeport: "The port opens on every node, however many replicas run." +
-      (swarm ? " If the listen port itself isn't published by the stack, a free one from its pool is added." : ""),
+      (swarm ? " Opening or closing a port restarts the replicas: every port is interrupted for about 10 seconds." : ""),
     loadbalancer: "Gets its own IP from MetalLB or the cloud, with the original port.",
   }[k];
 }
@@ -376,7 +376,7 @@ function exposeHtml(m) {
   const e = (CLUSTER.exposed || {})[mkey(m)];
   const kind = EXPOSE_LABEL[m.expose || CLUSTER.default_expose] || "";
   if (!e) return `${escapeHtml(kind)}<div class="text-xs text-slate-400">:${escapeHtml(m.listen_port || 443)}</div>`;
-  return `${escapeHtml(e.address || "—")}<div class="text-xs ${e.error ? "text-red-600" : "text-slate-400"} whitespace-normal">${escapeHtml(kind)}${e.error ? " · " + escapeHtml(e.error) : ""}</div>`;
+  return `${escapeHtml(e.address || "—")}<div class="text-xs ${e.error ? "text-red-600" : "text-slate-400"} whitespace-normal">${escapeHtml(kind)}${e.error || e.note ? " · " + escapeHtml(e.error || e.note) : ""}</div>`;
 }
 
 function paintExpose() {

@@ -12,10 +12,11 @@ way each platform does it. The leader reconciles continuously, so a deleted Serv
 
 Kubernetes: a Stream mapping gets its own Service; Reverse Proxy mappings with the same
 exposure share one, because HTTP is routed by host name.
-Swarm: Splitter never changes the published ports of its own running service - that restarts
-the replicas and, with start-first updates, can leave Docker's routing mesh dead for ALL ports
-of the service (seen on Docker 29.6). Instead the stack publishes a pool up front and a mapping
-whose own port isn't published also listens on a free pool port, like a Kubernetes NodePort.
+Swarm: the leader publishes exactly the ports the mappings use, by updating Splitter's own
+service. Swarm replaces the replicas to do that, so edits are collected into one update. While
+replicas with the old and the new port list run side by side Docker's routing mesh drops traffic
+to ALL ports (seen on 29.6; start-first can even leave it dead), so they are replaced together:
+measured 8 s, against 23 s one by one with two replicas. Ports from the stack file stay as they are.
 """
 import hashlib
 import json
@@ -33,6 +34,12 @@ import storage
 KINDS = ("internal", "nodeport", "loadbalancer")
 RESERVED = {config.PORT: "the dashboard", int(os.environ.get("SPLITTER_STATUS_PORT", "8090")): "the status endpoint"}
 MANAGED = "splitter.io/expose"
+PORTS_LABEL = "splitter.managed-ports"        # what we published, to tell it from the stack's own ports
+# Publishing one of these on every node would cut off SSH or the Swarm itself.
+NODE_PORTS = {("tcp", 22): "SSH", ("tcp", 2377): "Docker Swarm", ("tcp", 7946): "Docker Swarm",
+              ("udp", 7946): "Docker Swarm", ("udp", 4789): "Docker Swarm"}
+UPDATE_LABEL = "splitter.update-config"       # the stack's own update settings while ours are in place
+SETTLE = 3                                    # seconds without further edits before the ports change
 
 STATUS = {}                       # "domain:port" -> {"kind", "address", "error"}
 _wake = threading.Event()
@@ -218,90 +225,128 @@ def _sync_kubernetes(mappings):
 # --------------------------------------------------------------------------
 # Docker Swarm
 # --------------------------------------------------------------------------
-def published(ports):
-    """Endpoint ports of our service -> {(proto, port inside the replica): port on the nodes}."""
-    return {(p.get("Protocol", "tcp"), p["TargetPort"]): p["PublishedPort"] for p in ports or [] if p.get("PublishedPort")}
+def _entries(ports):
+    """API port list -> {(proto, port in the replica, port on the nodes)}"""
+    return {(p.get("Protocol", "tcp"), p["TargetPort"], p.get("PublishedPort")) for p in ports or []}
 
 
-def own_ports():
-    svc = docker_detect._api_get(f"/services/{cluster.store().service_id}")
-    return published(((svc.get("Endpoint") or {}).get("Ports")))
+def _parse_label(text):
+    out = set()
+    for item in filter(None, (text or "").split(",")):
+        proto, target, pub = re.split(r"[/:]", item)
+        out.add((proto, int(target), int(pub)))
+    return out
 
 
-def pick_listen(m, mappings, pub):
-    """The additional port `m` has to listen on to be reachable from outside, or None when its
-    own port is published. Raises ValueError. `mappings` = all other mappings."""
-    port, proto = _port(m), _proto(m)
-    kind, want = m.get("expose") or default_kind(), m.get("node_port")
-    http_ok = bool(m.get("waf_bound"))
-    used = {}                                     # port in the replica -> mapping (None = shareable by HTTP host name)
-    for o in mappings:
-        if _proto(o) != proto:
+def plan_ports(mappings, base, taken):
+    """(ports to publish besides `base`, {mapping: why it can't be}). `taken`: {(proto, node port): owner}."""
+    want, errors, owner = set(), {}, {(pr, pub): (t, "the Splitter stack") for pr, t, pub in base}
+    for m in mappings:
+        proto, port, ident = _proto(m), _port(m), _ident(m)
+        kind = m.get("expose") or default_kind()
+        in_base = [pub for pr, t, pub in base if (pr, t) == (proto, port)]
+        if kind == "internal":
+            if in_base:
+                errors[ident] = f"Port {port} is published by the Splitter stack, so it can't be internal."
             continue
-        for p in (_port(o), o.get("extra_listen")):
-            if p and not (http_ok and o.get("waf_bound") and o["domain"] != m["domain"]):
-                used[p] = _ident(o)
-    if port in used:
-        raise ValueError(f"Port {port} is already used by {used[port]}")
-    if kind == "internal":
-        if (proto, port) in pub:
-            raise ValueError(f"Port {port} is published on every node, so it can't be internal - pick a listen port outside the published ones.")
-        return None
-    free = {t: n for (pr, t), n in pub.items() if pr == proto and t not in used and t not in RESERVED}
-    if want:
-        target = next((t for t, n in free.items() if n == int(want)), None)
-        if target is None:
-            raise ValueError(f"Node port {want} is not available: use a free port that the Splitter stack publishes ({_ranges(free.values())}).")
-        return None if target == port else target
-    if port in free:
-        return None
-    keep = m.get("extra_listen")
-    pool = [t for t in free if t not in (80, 443)]
-    if keep in pool:
-        return keep
-    if http_ok:                                   # same port, other host name: share the node port as well
-        for o in mappings:
-            if o.get("waf_bound") and _port(o) == port and o.get("extra_listen") in pool:
-                return o["extra_listen"]
-        taken = {o.get("extra_listen") for o in mappings} | {_port(o) for o in mappings}
-        pool = [t for t in pool if t not in taken]
-    if not pool:
-        raise ValueError(f"No free published {proto.upper()} port is left - publish more in the stack file (SPLITTER_PORT_POOL).")
-    return max(pool)                              # from the top: people pick listen ports from the bottom
+        if kind != "nodeport":
+            errors[ident] = "Docker Swarm has no load balancer - choose Node port"
+            continue
+        if in_base and m.get("node_port") in (None, *in_base):
+            continue
+        pub = int(m.get("node_port") or port)
+        used = NODE_PORTS.get((proto, pub)) or taken.get((proto, pub))
+        target, by = owner.get((proto, pub), (port, None))
+        if used or target != port:
+            errors[ident] = f"Port {pub}/{proto} on the nodes is already used by {used or by} - set another node port."
+            continue
+        owner[(proto, pub)] = (port, ident)
+        want.add((proto, port, pub))
+    return want, errors
 
 
-def _ranges(nums):
-    out = []
-    for n in sorted(nums):
-        if out and n == out[-1][1] + 1:
-            out[-1][1] = n
-        else:
-            out.append([n, n])
-    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out) or "none left"
+def _swarm_view():
+    """(our service, ports of the stack file, ports we added, {(proto, node port): other service})"""
+    me = cluster.store().service_id
+    svc = docker_detect._api_get(f"/services/{me}")
+    spec = svc["Spec"]
+    current = _entries((spec.get("EndpointSpec") or {}).get("Ports"))
+    managed = _parse_label((spec.get("Labels") or {}).get(PORTS_LABEL)) & current
+    taken = {}
+    for o in docker_detect._api_get("/services"):
+        if o["ID"] != me:
+            for pr, _t, pub in _entries((o.get("Endpoint") or {}).get("Ports")):
+                taken[(pr, pub)] = "service " + o["Spec"]["Name"]
+    return svc, current - managed, managed, taken
 
 
-def assign(m):
-    """Set what `m` needs in order to be reachable (Swarm). Raises ValueError."""
+def check(m):
+    """Raises ValueError when `m`, about to be saved, can't be exposed (Swarm)."""
     if cluster.MODE != "swarm":
-        m["extra_listen"] = None
         return
-    others = [o for o in storage.list_mappings() if (o["domain"], _port(o)) != (m["domain"], _port(m)) and o.get("enabled", True)]
-    m["extra_listen"] = pick_listen(m, others, own_ports())
+    others = [o for o in active() if _ident(o) != _ident(m)]
+    _svc, base, _managed, taken = _swarm_view()
+    err = plan_ports(others + [m], base, taken)[1].get(_ident(m))
+    if err:
+        raise ValueError(err)
+
+
+_settling = {"want": None, "since": 0.0}
+
+
+def _publish(svc, base, want):
+    spec = json.loads(json.dumps(svc["Spec"]))
+    keep = [p for p in (spec.get("EndpointSpec") or {}).get("Ports") or [] if _entries([p]) <= base]
+    spec.setdefault("EndpointSpec", {})["Ports"] = keep + [
+        {"Protocol": pr, "TargetPort": t, "PublishedPort": pub, "PublishMode": "ingress"} for pr, t, pub in sorted(want)]
+    spec["Labels"] = {**(spec.get("Labels") or {}), PORTS_LABEL: ",".join(f"{pr}/{t}:{pub}" for pr, t, pub in sorted(want))}
+    spec["Labels"].setdefault(UPDATE_LABEL, json.dumps(spec.get("UpdateConfig")))
+    # pause, not rollback: a rollback would drop the ports again and we would retry for ever
+    spec["UpdateConfig"] = {**(spec.get("UpdateConfig") or {}), "Parallelism": 0, "Order": "stop-first", "FailureAction": "pause"}
+    cluster.store().request("POST", f"/services/{svc['ID']}/update?version={svc['Version']['Index']}", spec)
+
+
+def _restore_update_config(svc):
+    """Image updates are meant to roll the way the stack file says. Doesn't restart anything."""
+    spec = json.loads(json.dumps(svc["Spec"]))
+    orig = json.loads(spec["Labels"].pop(UPDATE_LABEL))
+    spec.pop("UpdateConfig", None)
+    if orig:
+        spec["UpdateConfig"] = orig
+    cluster.store().request("POST", f"/services/{svc['ID']}/update?version={svc['Version']['Index']}", spec)
 
 
 def _sync_swarm(mappings):
-    st, pub, status = cluster.store(), own_ports(), {}
+    svc, base, managed, taken = _swarm_view()
+    want, errors = plan_ports(mappings, base, taken)
+    state = (svc.get("UpdateStatus") or {}).get("State") or ""
+    rolling = state in ("updating", "rollback_started")
+    if want == managed:
+        _settling["want"] = None
+        if state in ("", "completed") and UPDATE_LABEL in (svc["Spec"].get("Labels") or {}):
+            _restore_update_config(svc)
+    elif _settling["want"] != want:
+        _settling.update(want=want, since=time.monotonic())
+    elif not rolling and time.monotonic() - _settling["since"] >= SETTLE:
+        cluster.log.info("expose: publishing %s", sorted(want))
+        _publish(svc, base, want)
+        _settling["want"], rolling, managed = None, True, want
+    status = {}
     for m in mappings:
-        kind, addr, err = m.get("expose") or default_kind(), None, None
-        if kind == "loadbalancer":
-            err = "Docker Swarm has no load balancer - choose Node port"
-        elif kind == "internal":
-            addr = f"{st.service}:{_port(m)}"
-        else:
-            node = pub.get((_proto(m), m.get("extra_listen") or _port(m)))
-            addr = f"<node>:{node}" if node else None
-            err = None if node else "its port is no longer published by the stack - save the mapping again to get a new one"
-        status[_ident(m)] = {"kind": kind, "address": addr, "error": err}
+        ident, port, proto = _ident(m), _port(m), _proto(m)
+        kind, addr, note = m.get("expose") or default_kind(), None, None
+        if ident not in errors:
+            if kind == "internal":
+                addr = f"{cluster.store().service}:{port}"
+            else:
+                pubs = {pub for pr, t, pub in base | managed if (pr, t) == (proto, port)}
+                pub = m.get("node_port") or (port if port in pubs else next(iter(pubs), port))
+                addr = f"<node>:{pub}"
+                if pub not in pubs or (rolling and (proto, port, pub) in managed):
+                    note = "opening the port - the replicas are restarting"
+                elif state == "paused":
+                    errors[ident] = "Swarm paused the port update - see `docker service ps`"
+        status[ident] = {"kind": kind, "address": addr, "error": errors.get(ident), "note": note}
     return status
 
 
@@ -328,7 +373,7 @@ def start_scheduler():
 
     def _loop():
         while True:
-            _wake.wait(timeout=10)
+            _wake.wait(timeout=SETTLE if _settling["want"] is not None else 10)
             _wake.clear()
             time.sleep(1)                         # let a burst of edits settle into one update
             try:

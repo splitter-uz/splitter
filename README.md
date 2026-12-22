@@ -490,9 +490,9 @@ kubectl -n splitter scale deploy/splitter --replicas=3
 | **Node port** | the host port itself | published port, answers on **every node** | `NodePort` Service |
 | **Load balancer** | own IP (macvlan) | not available | `LoadBalancer` Service (MetalLB / cloud), optional fixed IP |
 
-- **Swarm ports.** The stack publishes 80, 443 and a pool (`SPLITTER_PORT_POOL`, 30000-30099). A mapping on any other listen
-  port also gets a free pool port, instantly. To open the original number on the nodes, add it to `ports:` in the stack —
-  changing that list on a running stack interrupts all its ports for a few seconds.
+- **Swarm ports are dynamic.** Only 80 and 8088 are in the stack file; the port of a mapping is published when you create it and
+  closed when you delete it. Swarm restarts the replicas to do so, which interrupts **every** port for about 10 seconds
+  (HTTP mappings on a port that is already open don't cause it). Ports you list in the stack file stay open and avoid it. Ports used by SSH (22), Swarm itself or another service are refused.
 - **HTTP mappings share a port** by host name (type *Reverse Proxy*); every TCP/UDP mapping needs its own.
 - **Real client IP.** Swarm's routing mesh and Kubernetes `Cluster` traffic policy hide it, so IP access lists don't work there.
   On Kubernetes use `kind: DaemonSet` or a LoadBalancer.
