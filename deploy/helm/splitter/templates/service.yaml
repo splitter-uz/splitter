@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "splitter.fullname" . }}-ingress
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "splitter.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if eq .Values.service.type "LoadBalancer" }}
+  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  {{- with .Values.service.loadBalancerIP }}
+  loadBalancerIP: {{ . }}
+  {{- end }}
+  {{- end }}
+  selector: {{- include "splitter.selector" . | nindent 4 }}
+  ports:
+    - {name: http, port: {{ .Values.service.port }}, targetPort: http}
+{{- if and (eq .Values.mode "single") .Values.ui.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "splitter.fullname" . }}-ui
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "splitter.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  publishNotReadyAddresses: true      # the dashboard stays reachable even if ingress is off/unhealthy
+  selector: {{- include "splitter.selector" . | nindent 4 }}
+  ports:
+    - {name: ui, port: {{ .Values.ui.port }}, targetPort: ui}
+{{- end }}

@@ -1,0 +1,74 @@
+# mode: "single" -> one replica with the dashboard and a persistent volume (policy edited in the UI)
+#       "ha"     -> stateless ingress-only replicas (policy from the ConfigMap below); scale freely
+mode: single
+
+image:
+  repository: qobil7681/splitter
+  tag: ""                    # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+
+# Wildcard base domain: <service>.<namespace>.<baseDomain>  (point *.baseDomain at the LoadBalancer IP)
+baseDomain: apps.example.com
+
+# Policy. Used by mode=ha (ConfigMap, authoritative). In mode=single only baseDomain/provider seed the first boot;
+# afterwards edit policy on the dashboard's Ingress page.
+defaultExpose: true
+syncInterval: 5
+accessLists: {}
+#  office: ["203.0.113.0/24"]
+namespaces: {}
+#  shop:    {expose: true}
+#  private: {expose: true, access_list: office, rate_rps: 50}
+#  staging: {expose: false}
+
+replicaCount: 2              # mode=ha only (ignored when autoscaling.enabled)
+autoscaling:                 # mode=ha only
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+podDisruptionBudget:         # mode=ha only
+  enabled: true
+  minAvailable: 1
+
+persistence:                 # mode=single only
+  size: 1Gi
+  storageClass: ""
+  existingClaim: ""
+
+service:                     # the public entry point (MetalLB / cloud LB)
+  type: LoadBalancer
+  port: 80
+  externalTrafficPolicy: Local   # keeps the real client IP for access lists / rate limits
+  loadBalancerIP: ""             # legacy field; prefer the annotation below
+  annotations: {}
+  #  metallb.io/loadBalancerIPs: 192.168.11.240
+
+ui:                          # mode=single only: dashboard Service (ClusterIP; use kubectl port-forward)
+  enabled: true
+  port: 8088
+
+metallb:                     # optional: create the address pool (MetalLB must already be installed)
+  createPool: false
+  addresses: ["192.168.11.240-192.168.11.245"]
+
+rbac:
+  create: true
+serviceAccount:
+  create: true
+  name: ""
+
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {memory: 512Mi}
+
+terminationGracePeriodSeconds: 45
+preStopSleepSeconds: 10      # mode=ha: let kube-proxy/LB drop the pod before nginx quits
+topologySpread: true
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+podLabels: {}
+extraEnv: []
+#  - {name: SPLITTER_SOMETHING, value: "x"}

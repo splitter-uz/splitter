@@ -1,0 +1,13 @@
+Splitter ingress ({{ .Values.mode }} mode) installed in namespace {{ .Release.Namespace }}.
+
+1. Get the entry address (MetalLB assigns it):
+     kubectl -n {{ .Release.Namespace }} get svc {{ include "splitter.fullname" . }}-ingress
+   Point a wildcard DNS record  *.{{ .Values.baseDomain }}  at it.
+2. Services are routed as  <service>.<namespace>.{{ .Values.baseDomain }}
+{{- if eq .Values.mode "single" }}
+3. Dashboard (create the admin account on first visit):
+     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "splitter.fullname" . }}-ui {{ .Values.ui.port }}:{{ .Values.ui.port }}
+{{- else }}
+3. Policy lives in the ConfigMap {{ include "splitter.fullname" . }}-config (edit values.yaml and `helm upgrade`).
+   Replica status: kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "splitter.fullname" . }} -- curl -s localhost:{{ .Values.ui.port }}/api/ingress/replica
+{{- end }}

@@ -491,6 +491,9 @@ System namespaces (`kube-system`, `metallb-system`, `istio-system`, `cilium`, �
   `deploy/swarm/splitter-ingress-ha.yml` (+ `ingress.json`). Edits propagate in about a minute; an invalid edit keeps the last good settings
   (`/api/ingress/replica` shows `config_error`) and a replica that never saw a valid config stays un-ready, so a bad rollout stalls instead of taking traffic.
 
+**Helm (Kubernetes)** — `helm install splitter ./deploy/helm/splitter -n splitter-system --create-namespace --set baseDomain=apps.example.com`
+(add `--set mode=ha` for the scalable stateless mode; policy then comes from `namespaces`/`accessLists` in values). See `deploy/helm/splitter/README.md`.
+
 **Notes**
 
 - On Swarm, Splitter can only reach services on networks it shares. Put services on a shared overlay, `docker service update --network-add`, or enable *auto-attach*.
@@ -644,6 +647,7 @@ splitter/
 ├── frontend/                 # Tailwind single-page UI
 ├── deploy/                   # systemd unit · sudoers · nginx snippet
 │   ├── kubernetes/           #   ingress manifests (single, HA) + MetalLB pool
+│   ├── helm/splitter/        #   Helm chart (single / ha modes)
 │   └── swarm/                #   ingress stacks (single, HA) + ingress.json
 ├── tests/                    # unit tests: cd backend && python -m unittest discover -s ../tests
 ├── Dockerfile · docker-compose.yml · docker/entrypoint.sh
