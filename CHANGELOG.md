@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 — One service, any scale
+- **Cluster mode** (`SPLITTER_CLUSTER=swarm|kubernetes`): one Splitter service with any number of equal replicas. Leader election and shared state use the orchestrator's own store (encrypted Docker configs / Kubernetes Secrets); no volume. `deploy/swarm/splitter.yml`, `deploy/kubernetes/splitter.yaml`, Helm `mode: cluster`.
+- **Expose per mapping**: internal / node port / load balancer. Kubernetes gets one Service per mapping; on Swarm a port the stack doesn't publish gets one from the published pool.
+- Restoring a single-host backup into a cluster converts the bind addresses and applies the mappings.
+- **Helm, breaking:** the default `mode` is now `cluster`; set `mode: single` to keep an existing single install. `service.externalTrafficPolicy` is `Cluster` for NodePort unless set.
+- Fixes: Swarm auto-attach tried to join Docker's predefined `host` network and broke the service; a failed reload left the bad config behind; long ingress host names could make nginx reject the config; concurrent config changes could trip over each other.
+
 ## 0.3.1 — Helm chart
 - **Helm chart** `deploy/helm/splitter` for the Kubernetes ingress. `mode: single` (dashboard + PVC) or `mode: ha` (stateless replicas, ConfigMap policy from values, HPA, PDB, checksum rollout). Optional MetalLB pool, `externalTrafficPolicy: Local`, PVC kept on uninstall.
 - README: full Helm section (install, values table, HA example, operations).

@@ -465,6 +465,48 @@ services:
 
 ---
 
+## 🧩 One service, any scale (Swarm & Kubernetes)
+
+Run Splitter as **one service** and scale it like any other. Every replica serves the dashboard, all mappings and the
+ingress; one is elected leader and does the writing. There is no volume — the state lives in the orchestrator's own store.
+
+```bash
+# Docker Swarm
+docker network create -d overlay --attachable splitter-net
+openssl rand -hex 32 | docker secret create splitter_cluster_key -      # keep a copy: it encrypts the state
+docker stack deploy -c deploy/swarm/splitter.yml splitter
+docker service scale splitter_splitter=3
+
+# Kubernetes
+helm install splitter ./deploy/helm/splitter -n splitter --create-namespace --set baseDomain=apps.example.com
+kubectl -n splitter scale deploy/splitter --replicas=3
+```
+
+**Expose** — chosen per mapping:
+
+| | Docker (single host) | Swarm | Kubernetes |
+|---|---|---|---|
+| **Internal** | – | overlay network only | `ClusterIP` Service |
+| **Node port** | the host port itself | published port, answers on **every node** | `NodePort` Service |
+| **Load balancer** | own IP (macvlan) | not available | `LoadBalancer` Service (MetalLB / cloud), optional fixed IP |
+
+- **Swarm ports.** The stack publishes 80, 443 and a pool (`SPLITTER_PORT_POOL`, 30000-30099). A mapping on any other listen
+  port also gets a free pool port, instantly. To open the original number on the nodes, add it to `ports:` in the stack —
+  changing that list on a running stack interrupts all its ports for a few seconds.
+- **HTTP mappings share a port** by host name (type *Reverse Proxy*); every TCP/UDP mapping needs its own.
+- **Real client IP.** Swarm's routing mesh and Kubernetes `Cluster` traffic policy hide it, so IP access lists don't work there.
+  On Kubernetes use `kind: DaemonSet` or a LoadBalancer.
+- **Failover.** A stopped leader hands over in about a second. After a crash the dashboard is read-only for up to ~20 s;
+  the other replicas keep serving traffic.
+- **A missing backend** (service removed) answers 502 and comes back by itself; other mappings are unaffected.
+- **Memory:** about 60 MB per replica, 200 MB with the WAF, plus more for every WAF mapping. Both manifests reserve 256 MB, so
+  scaling too far leaves replicas *pending* instead of starving the node.
+- **Moving from a single host:** restore its backup on the *Backups* page; bind addresses become `0.0.0.0`. Backends such as
+  `127.0.0.1` pointed at the old host and need a new address.
+- **Not available in cluster mode:** sub-interfaces, the host firewall and forward proxies. Logs, live traffic and backup files are per
+  replica — download backups you want to keep.
+- Swarm replicas run on manager nodes and need the Docker socket writable; that equals root on the cluster.
+
 ## ☸️ Cluster ingress (Docker Swarm & Kubernetes)
 
 Splitter can be the **edge of a cluster**, like Istio/Traefik: it listens on `:80` and routes
@@ -482,8 +524,9 @@ System namespaces (`kube-system`, `metallb-system`, `istio-system`, `cilium`, �
 **Per-service overrides** (Swarm labels / Kubernetes annotations): `splitter.expose` (`true|false`), `splitter.host`,
 `splitter.path`, `splitter.port` (name or number), `splitter.access-list`.
 
-**Two ways to run it**
+**Ways to run it**
 
+- *One scalable service with the dashboard* (recommended) — see [One service, any scale](#-one-service-any-scale-swarm--kubernetes).
 - *Single instance with the dashboard* — `deploy/kubernetes/splitter-ingress.yaml` (+ `metallb-pool.yaml` for a LAN LoadBalancer IP) or `deploy/swarm/splitter-ingress.yml`.
 - *Scalable / HA, data plane only* — `SPLITTER_INGRESS_ONLY=1`: no dashboard, no local state, settings come from a declarative file
   (`SPLITTER_INGRESS_CONFIG`, default `/etc/splitter/ingress.json`: a ConfigMap on Kubernetes, a Docker config on Swarm). Every replica discovers
@@ -496,7 +539,7 @@ System namespaces (`kube-system`, `metallb-system`, `istio-system`, `cilium`, �
 The chart lives in `deploy/helm/splitter` (needs Helm 3 and a LoadBalancer provider such as MetalLB).
 
 ```bash
-# single instance with the dashboard
+# one scalable service with the dashboard (mode=cluster)
 helm install splitter ./deploy/helm/splitter -n splitter-system --create-namespace \
   --set baseDomain=apps.example.com
 
@@ -524,18 +567,19 @@ metallb:
 
 | Value | Default | Meaning |
 |---|---|---|
-| `mode` | `single` | `single` = 1 pod + dashboard + PVC · `ha` = stateless replicas, ConfigMap policy, HPA, PDB |
+| `mode` | `cluster` | `cluster` = N equal replicas with dashboard and mappings, no volume · `single` = 1 pod + dashboard + PVC · `ha` = stateless replicas, ConfigMap policy, HPA, PDB |
 | `baseDomain` | `apps.example.com` | wildcard domain: `<service>.<namespace>.<baseDomain>` |
 | `namespaces` / `accessLists` / `defaultExpose` | `{}` / `{}` / `true` | namespace policy (authoritative in `ha`; in `single` edit it on the Ingress page) |
 | `image.repository` / `image.tag` | `qobil7681/splitter` / chart `appVersion` | image to run |
 | `service.type` / `service.nodePort` / `service.annotations` | `LoadBalancer` / empty / `{}` | `LoadBalancer`, `NodePort` or `ClusterIP`; node port pin; MetalLB IP pin / cloud LB options |
-| `service.externalTrafficPolicy` | `Local` | keeps the real client IP for access lists and rate limits |
+| `kind` | `Deployment` | `cluster` mode: `DaemonSet` = one pod per node, node ports keep the client IP |
+| `service.externalTrafficPolicy` | auto | `Local` (real client IP) for LoadBalancer and DaemonSet, `Cluster` (every node answers) for NodePort |
 | `persistence.size` / `.storageClass` / `.existingClaim` | `1Gi` / `""` / `""` | `single` mode data volume |
-| `ui.enabled` / `ui.port` | `true` / `8088` | dashboard Service (ClusterIP) in `single` mode |
-| `autoscaling.*` / `podDisruptionBudget.*` | HPA 2–10 @ 70% CPU / `minAvailable: 1` | `ha` mode only |
+| `ui.enabled` / `ui.port` | `true` / `8088` | dashboard Service (ClusterIP) in `cluster` and `single` mode |
+| `autoscaling.*` / `podDisruptionBudget.*` | HPA 2–10 @ 70% CPU / `minAvailable: 1` | HPA is on by default in `ha` only |
 | `resources`, `nodeSelector`, `tolerations`, `affinity`, `extraEnv` | | usual pod settings |
 
-- **Dashboard (single):** `kubectl -n splitter-system port-forward svc/<release>-splitter-ui 8088:8088`, then create the admin account.
+- **Dashboard:** `kubectl -n splitter-system port-forward svc/<release>-splitter-ui 8088:8088`, then create the admin account.
 - **Policy change in `ha`:** edit values and `helm upgrade` — the ConfigMap checksum rolls the pods with no dropped requests.
 - **Uninstall:** `helm uninstall splitter -n splitter-system`. The PVC (users, settings) is **kept** on purpose; delete it by hand to wipe.
 - **Check a replica:** `kubectl -n splitter-system exec deploy/<release>-splitter -- curl -s localhost:8088/api/ingress/replica`.
@@ -551,13 +595,13 @@ metallb:
 | Swarm | **Node port, host mode** — only nodes running a replica, real client IP | `SPLITTER_PUBLISH_MODE=host docker stack deploy …` (default for the single stack) |
 
 The dashboard Service has the same choice in single mode (`ui.type`, `ui.nodePort`); on Swarm it is published as `SPLITTER_UI_PORT` (default 8088).
-`externalTrafficPolicy: Local` (default for LoadBalancer/NodePort) and Swarm host mode keep the real client IP for access lists and rate limits; the mesh / `Cluster` policy NATs it.
+`externalTrafficPolicy: Local` (default for LoadBalancer) and Swarm host mode keep the real client IP for access lists and rate limits; the mesh / `Cluster` policy NATs it.
 
 **Notes**
 
 - On Swarm, Splitter can only reach services on networks it shares. Put services on a shared overlay, `docker service update --network-add`, or enable *auto-attach*.
 - MetalLB on a Swarm node: the speaker needs `METALLB_ML_BIND_PORT=7947` (Swarm already uses 7946).
-- Use `externalTrafficPolicy: Local` (already set) to keep the real client IP for access lists and rate limits.
+- With NodePort set `service.externalTrafficPolicy=Local` if access lists or rate limits need the real client IP.
 
 ---
 
@@ -586,6 +630,10 @@ The dashboard Service has the same choice in single mode (`ui.type`, `ui.nodePor
 | `SPLITTER_STATUS_PORT` | `8090` | Loopback port of the nginx `stub_status` endpoint Splitter provisions for Monitoring. |
 | `SPLITTER_SNIPPET_DIR` | `/etc/nginx/conf.d/splitter-snippets` | Where config‑snippet `include` files are written. |
 | `SPLITTER_SIMULATE` | auto | `1` = dry‑run; auto‑on when not on a Linux nginx host. |
+| `SPLITTER_CLUSTER` | _(off)_ | Cluster mode: `swarm` or `kubernetes`. Set by the manifests. |
+| `SPLITTER_CLUSTER_KEY_FILE` | `/run/secrets/splitter_cluster_key` | Swarm: key that encrypts the shared state (16+ characters). |
+| `SPLITTER_DEFAULT_EXPOSE` | `nodeport` | Cluster mode: default for new mappings — `internal`, `nodeport` or `loadbalancer`. |
+| `SPLITTER_CLUSTER_TTL` | `15` | Seconds without a sign of life before another replica takes over as leader. |
 | `SPLITTER_INGRESS` | _(off)_ | Enable cluster ingress at first boot: `swarm`, `kubernetes` or `auto`. |
 | `SPLITTER_INGRESS_DOMAIN` | `ingress.local` | Base domain for `<service>.<namespace>.<domain>`. |
 | `SPLITTER_INGRESS_ONLY` | `0` | `1` = stateless ingress replica (no dashboard/state, declarative config) for HA/scaling. |
@@ -693,6 +741,8 @@ splitter/
 │   ├── docker_detect.py      #   Docker/Swarm container & service discovery
 │   ├── docker_reconcile.py   #   periodic re-resolve of Docker-backed backends
 │   ├── docker_events.py      #   real-time Docker events -> instant reconcile
+│   ├── cluster.py            #   cluster mode: leader election, shared state, request forwarding
+│   ├── expose.py             #   how mappings are reachable: Swarm ports, Kubernetes Services
 │   ├── ingress.py            #   cluster ingress: Swarm/Kubernetes discovery, policy, nginx render + sync
 │   ├── activity.py           #   audit log
 │   ├── metrics.py            #   host CPU/RAM/disk/network for Monitoring
@@ -706,7 +756,7 @@ splitter/
 ├── frontend/                 # Tailwind single-page UI
 ├── deploy/                   # systemd unit · sudoers · nginx snippet
 │   ├── kubernetes/           #   ingress manifests (single, HA) + MetalLB pool
-│   ├── helm/splitter/        #   Helm chart (single / ha modes)
+│   ├── helm/splitter/        #   Helm chart (cluster / single / ha modes)
 │   └── swarm/                #   ingress stacks (single, HA) + ingress.json
 ├── tests/                    # unit tests: cd backend && python -m unittest discover -s ../tests
 ├── Dockerfile · docker-compose.yml · docker/entrypoint.sh
@@ -766,6 +816,12 @@ On‑host state (survives redeploys):
 ---
 
 ## 🆕 What's new
+
+### 0.4.0
+
+- **🧩 One service, any scale** — on Swarm and Kubernetes every replica serves the dashboard, mappings and ingress; the state is shared, no volume.
+- **🌐 Expose per mapping** — internal, node port or load balancer.
+- **⎈ Helm** — new default `mode: cluster` (set `mode: single` when upgrading an existing single install).
 
 ### 0.3.0
 

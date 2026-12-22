@@ -1,0 +1,216 @@
+# Splitter on Kubernetes - ONE Deployment, any number of replicas (the Helm chart's defaults, rendered).
+#
+#   kubectl create namespace splitter
+#   kubectl apply -n splitter -f deploy/kubernetes/splitter.yaml
+#   kubectl -n splitter scale deploy/splitter --replicas=3
+#
+# Uses the namespace "splitter" (the RBAC subjects name it). No volume: the state lives in a
+# Secret. Set SPLITTER_INGRESS_DOMAIN, and SPLITTER_DEFAULT_EXPOSE to nodeport without MetalLB.
+---
+# Source: splitter/templates/ha.yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: splitter
+  namespace: splitter
+  labels:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: splitter
+      app.kubernetes.io/instance: splitter
+---
+# Source: splitter/templates/rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: splitter
+  namespace: splitter
+  labels:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+---
+# Source: splitter/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: splitter
+  labels:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, services, endpoints]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+---
+# Source: splitter/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: splitter
+  labels:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: splitter}
+subjects:
+  - {kind: ServiceAccount, name: splitter, namespace: splitter}
+---
+# Source: splitter/templates/rbac.yaml
+# The shared state (Secrets), the leader election (Lease) and one Service per exposed mapping.
+# Secrets can't be limited by name here, so give Splitter a namespace of its own.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: splitter
+  namespace: splitter
+  labels:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, create, delete]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, create, update, delete]
+---
+# Source: splitter/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: splitter
+  namespace: splitter
+  labels:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: splitter}
+subjects:
+  - {kind: ServiceAccount, name: splitter, namespace: splitter}
+---
+# Source: splitter/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: splitter-ingress
+  namespace: splitter
+  labels:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Source: splitter/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: splitter-ui
+  namespace: splitter
+  labels:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+spec:
+  type: ClusterIP
+  publishNotReadyAddresses: false      # single: the dashboard stays reachable even if ingress is off/unhealthy
+  selector:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+  ports:
+    - name: ui
+      port: 8088
+      targetPort: ui
+---
+# Source: splitter/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: splitter
+  namespace: splitter
+  labels:
+    app.kubernetes.io/name: splitter
+    app.kubernetes.io/instance: splitter
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: splitter
+      app.kubernetes.io/instance: splitter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: splitter
+        app.kubernetes.io/instance: splitter
+      annotations:
+    spec:
+      serviceAccountName: splitter
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: splitter
+              app.kubernetes.io/instance: splitter
+      containers:
+        - name: splitter
+          image: qobil7681/splitter:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: SPLITTER_CLUSTER, value: kubernetes}
+            - {name: SPLITTER_CLUSTER_NAME, value: splitter}
+            - {name: SPLITTER_POD_SELECTOR, value: "app.kubernetes.io/name=splitter,app.kubernetes.io/instance=splitter"}
+            - {name: SPLITTER_OWNER_SERVICE, value: splitter-ingress}
+            - {name: SPLITTER_DEFAULT_EXPOSE, value: loadbalancer}
+            - {name: SPLITTER_NODEPORT_POLICY, value: Cluster}
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: SPLITTER_INGRESS, value: kubernetes}
+            - {name: SPLITTER_INGRESS_DOMAIN, value: "apps.example.com"}
+            - {name: SPLITTER_NIC, value: auto}
+            - {name: SPLITTER_IP_NONLOCAL_BIND, value: "0"}
+            - {name: SPLITTER_PORT, value: "8088"}
+          ports:
+            - {name: http, containerPort: 80}
+            - {name: ui, containerPort: 8088}
+          readinessProbe:
+            httpGet: {path: /api/cluster/replica, port: ui}
+            periodSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /api/cluster/replica, port: 8088}
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 6
+          lifecycle:
+            preStop:                 # then SIGTERM: hand over leadership, drain nginx, exit
+              exec: {command: [sleep, "10"]}
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          securityContext:
+            capabilities:
+              add: [NET_BIND_SERVICE]
