@@ -10,10 +10,15 @@ Splitter ingress ({{ .Values.mode }} mode) installed in namespace {{ .Release.Na
    Point a wildcard DNS record  *.{{ .Values.baseDomain }}  at the EXTERNAL-IP.
 {{- end }}
 2. Services are routed as  <service>.<namespace>.{{ .Values.baseDomain }}
-{{- if eq .Values.mode "single" }}
+{{- if ne .Values.mode "ha" }}
 3. Dashboard (create the admin account on first visit):
      kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "splitter.fullname" . }}-ui {{ .Values.ui.port }}:{{ .Values.ui.port }}
 {{- else }}
 3. Policy lives in the ConfigMap {{ include "splitter.fullname" . }}-config (edit values.yaml and `helm upgrade`).
    Replica status: kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "splitter.fullname" . }} -- curl -s localhost:{{ .Values.ui.port }}/api/ingress/replica
+{{- end }}
+{{- if eq .Values.mode "cluster" }}
+4. Scale it:      kubectl -n {{ .Release.Namespace }} scale deploy/{{ include "splitter.fullname" . }} --replicas=3
+   Exposed mappings: kubectl -n {{ .Release.Namespace }} get svc -l splitter.io/expose={{ include "splitter.fullname" . }}
+   `helm uninstall` keeps the state: kubectl -n {{ .Release.Namespace }} get secret -l splitter.io/state={{ include "splitter.fullname" . }}-state
 {{- end }}

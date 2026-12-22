@@ -1566,14 +1566,18 @@ def host_metrics():
 def cluster_replica_status():
     """Public, minimal: which replica answered, who leads, which state it serves."""
     st = cluster.status()
-    return jsonify({"ok": not st["error"], **st})
+    body = jsonify({"ok": not st["error"], **st})
+    if cluster.enabled() and not os.path.exists(cluster.NGINX_PID):      # health checks use this
+        return body, 503
+    return body
 
 
 @app.get("/api/cluster")
 @require_role(*ANY_ROLE)
 def cluster_status():
     """Cluster mode, leader, and how every mapping is reachable from outside."""
-    return jsonify({"ok": True, **cluster.status(), "default_expose": expose.default_kind(),
+    return jsonify({"ok": True, **cluster.status(), "unresolved": nm.unresolved_backends() if cluster.enabled() else [],
+                    "default_expose": expose.default_kind(),
                     "kinds": [k for k in expose.KINDS if not (k == "loadbalancer" and cluster.MODE == "swarm")],
                     "exposed": expose.STATUS})
 

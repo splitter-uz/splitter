@@ -64,7 +64,7 @@ _lock = threading.RLock()          # serialises publish/apply
 _count = threading.Lock()
 _state = {"leader": None, "addrs": [], "is_leader": False, "gen": 0, "digest": None, "applied_at": None,
           "error": None, "renewed": 0.0, "seen_version": None, "seen_at": 0.0, "synced": False,
-          "reload_due": False, "pending": None, "writers": 0}
+          "reload_due": False, "stopping": False, "rechecked": 0.0, "pending": None, "writers": 0}
 _app = None
 _store = None
 
@@ -433,13 +433,15 @@ def _pull(rec, reload=True):
         _refresh_secret()
     if _state["reload_due"] and reload:
         import nginx_manager as nm
-        # The leader validated this config already and `nginx -s reload` checks it again, so no
-        # separate `nginx -t`. Followers spread out: parsing the WAF rules is CPU-heavy, and
+        # The leader validated this config already and the reload is verified, so no separate
+        # `nginx -t`. Followers spread out: parsing the WAF rules is CPU-heavy, and
         # many replicas doing it in the same instant can starve a small node.
         if _app is not None:
             time.sleep(random.uniform(0, 2))
         nm._heal_missing_log_dirs()
-        res = nm.reload_nginx()
+        res = nm.reload_verified()
+        if not res["ok"] and nm.test_config()["ok"]:      # e.g. it set aside a backend that is gone
+            res = nm.reload_verified()
         if not res["ok"]:
             raise ClusterError("could not load the cluster state: " + str(res.get("detail"))[-300:])
         _state["reload_due"] = False
@@ -510,6 +512,8 @@ def _step(reload=True):
         t0 = time.monotonic()
         rec, version = _store.read()
         _saw(rec, version)
+        if _state["stopping"]:                    # draining: don't take back what release() gave up
+            return
         mine = bool(rec) and rec.get("holder") == NODE_ID
         if mine:
             if not _state["is_leader"]:
@@ -529,6 +533,12 @@ def _step(reload=True):
                 _state.update(is_leader=True, renewed=t0, leader=NODE_ID)
                 log.info("cluster: %s is now the leader (generation %s)", NODE_ID, (rec or {}).get("gen") or 0)
         _state["synced"] = bool(_state["is_leader"] or (rec and rec.get("ref")))
+    if _app is not None and time.monotonic() - _state["rechecked"] > 10:
+        import nginx_manager as nm
+        _state["rechecked"] = time.monotonic()
+        if nm.unresolved_backends():
+            for name in nm.recheck_unresolved():
+                log.info("cluster: backend %s resolves again", name)
     if is_leader() and _app is not None:
         _publish_background()
 
@@ -597,7 +607,10 @@ def boot():
 
 def release():
     """Hand leadership over right away (graceful stop) instead of letting it expire."""
-    if not enabled() or not _state["is_leader"]:
+    if not enabled():
+        return
+    _state["stopping"] = True
+    if not _state["is_leader"]:
         return
     try:
         publish()

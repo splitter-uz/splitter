@@ -98,6 +98,10 @@ def _selector():
     return dict(p.split("=", 1) for p in raw.split(",") if "=" in p)
 
 
+# One replica per node (DaemonSet): node ports can keep the caller's address on every node.
+NODEPORT_LOCAL = os.environ.get("SPLITTER_NODEPORT_POLICY", "").lower() == "local"
+
+
 def _needs_client_ip(m):
     return bool(m.get("access_list"))
 
@@ -134,7 +138,7 @@ def desired_services(mappings, service, ns):
         if kind != "internal":
             # Local keeps the caller's address (access lists need it) but only nodes running a
             # replica answer; Cluster answers on every node and hides the address.
-            local = kind == "loadbalancer" or _needs_client_ip(m)
+            local = kind == "loadbalancer" or NODEPORT_LOCAL or _needs_client_ip(m)
             if local or "externalTrafficPolicy" not in svc["spec"]:
                 svc["spec"]["externalTrafficPolicy"] = "Local" if local else "Cluster"
         if kind == "loadbalancer" and m.get("lb_ip"):
@@ -147,20 +151,29 @@ def desired_services(mappings, service, ns):
     return out
 
 
+def _spec_hash(svc):
+    return (svc["metadata"].get("annotations") or {}).get("splitter.io/spec")
+
+
 def _sync_kubernetes(mappings):
     st = cluster.store()
     base = f"/api/v1/namespaces/{st.ns}/services"
     want = desired_services(mappings, st.service, st.ns)
     have = {s["metadata"]["name"]: s for s in
             st.request("GET", f"{base}?labelSelector=" + urllib.parse.quote(f"{MANAGED}={st.service}"))["items"]}
-    errors = {}
+    errors, owner = {}, []
+    owner_name = os.environ.get("SPLITTER_OWNER_SERVICE")      # uninstalling Splitter removes these Services too
+    if owner_name and any(n not in have or _spec_hash(have[n]) != _spec_hash(want[n]) for n in want):
+        o = st.request("GET", f"{base}/{owner_name}", missing_ok=True)
+        if o:
+            owner = [{"apiVersion": "v1", "kind": "Service", "name": owner_name, "uid": o["metadata"]["uid"]}]
     for name in have.keys() - want.keys():
         st.request("DELETE", f"{base}/{name}", missing_ok=True)
     for name, svc in want.items():
         cur = have.get(name)
-        ann = lambda s: ((s or {}).get("metadata", {}).get("annotations") or {}).get("splitter.io/spec")   # noqa: E731
-        if cur and ann(cur) == ann(svc):
+        if cur and _spec_hash(cur) == _spec_hash(svc):
             continue
+        svc["metadata"]["ownerReferences"] = owner
         try:
             if cur:
                 body = json.loads(json.dumps(svc))

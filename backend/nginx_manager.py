@@ -10,18 +10,34 @@ no shell-injection surface even though the inputs are user supplied. Inputs are
 additionally validated upstream in `validators.py`.
 """
 import datetime
+import functools
+import glob
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 import config
 import snippets
 import storage
+
+# Held while config files are written, validated and loaded. `nginx -t` and a reload look at
+# every file, so without it one job trips over what another one is still validating.
+CONF_LOCK = threading.RLock()
+
+
+def _locked(fn):
+    @functools.wraps(fn)
+    def inner(*a, **k):
+        with CONF_LOCK:
+            return fn(*a, **k)
+    return inner
 
 
 # --------------------------------------------------------------------------
@@ -1432,6 +1448,7 @@ def remove_forward_proxy_conf(name):
     return StepResult("Remove Forward Proxy config", True, detail)
 
 
+@_locked
 def apply_forward_proxy(fp):
     """Write the config, validate, reload. No IP provisioning — a forward
     proxy always binds an address that already exists (physical interface or
@@ -1605,14 +1622,78 @@ def _heal_missing_log_dirs():
             ensure_log_dir(m["domain"], _mapping_port(m))
         for f in storage.fwdproxy_list():
             ensure_fwdproxy_log_dir(f["name"])
+        for path in glob.glob(os.path.join(config.STREAM_CONF_DIR, "*.conf")) + \
+                glob.glob(os.path.join(os.path.dirname(http_conf_path_for("x", 1)), "splitter-*.conf")):   # also files without a record
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    w = line.split()
+                    if len(w) > 1 and w[0] in ("access_log", "error_log") and w[1].startswith(config.LOG_DIR + "/"):
+                        os.makedirs(os.path.dirname(w[1].rstrip(";")), exist_ok=True)
     except Exception:
         pass
 
 
-def test_config():
-    _heal_missing_log_dirs()
+def _nginx_t():
     return run_cmd("Validate Nginx config (nginx -t)",
                    _privileged([config.NGINX_BIN, "-t"]))
+
+
+# nginx refuses a whole configuration when a single backend name doesn't resolve, e.g. because
+# that service was removed. In a cluster (our own container, so our own /etc/hosts) such a name
+# gets an address that refuses at once: its mapping answers 502, everything else keeps working.
+HOSTS_FILE = "/etc/hosts"
+_STUB_IP, _STUB_MARK = "255.255.255.255", "# splitter: does not resolve"
+_NO_HOST = re.compile(r'host not found in upstream "([A-Za-z0-9._-]+)(?::\d+)?" in ([^\s:]+)')
+
+
+def unresolved_backends():
+    try:
+        with open(HOSTS_FILE, encoding="utf-8") as fh:
+            return [ln.split()[1] for ln in fh if _STUB_MARK in ln]
+    except OSError:
+        return []
+
+
+def _set_stubs(names):
+    with open(HOSTS_FILE, "r+", encoding="utf-8") as fh:      # a bind mount: rewrite in place
+        keep = [ln for ln in fh if _STUB_MARK not in ln]
+        if keep and not keep[-1].endswith("\n"):
+            keep[-1] += "\n"
+        fh.seek(0)
+        fh.writelines(keep + [f"{_STUB_IP} {n} {_STUB_MARK}\n" for n in names])
+        fh.truncate()
+
+
+def _resolves(name):
+    """By DNS only, i.e. ignoring our own entry in the hosts file."""
+    return subprocess.run(["getent", "-s", "hosts:dns", "ahostsv4", name], capture_output=True, timeout=10).returncode == 0
+
+
+@_locked
+def recheck_unresolved():
+    """Backends that are back get their real address again."""
+    names = unresolved_backends()
+    back = [n for n in names if _resolves(n)]
+    if back:
+        _set_stubs([n for n in names if n not in back])
+        reload_nginx()
+    return back
+
+
+def test_config(own=()):
+    """`own`: files being changed right now - an unknown backend in those is the caller's error."""
+    _heal_missing_log_dirs()
+    res = _nginx_t()
+    for _ in range(200):
+        hit = None if res["ok"] or not os.environ.get("SPLITTER_CLUSTER") else _NO_HOST.search(str(res.get("detail")))
+        if not hit or hit.group(2) in own or hit.group(1) in unresolved_backends():
+            break
+        try:
+            _set_stubs(unresolved_backends() + [hit.group(1)])
+        except OSError:
+            break
+        res = _nginx_t()
+    return res
 
 
 def reload_nginx():
@@ -1621,6 +1702,32 @@ def reload_nginx():
     else:
         argv = _privileged([config.NGINX_BIN, "-s", "reload"])
     return run_cmd("Reload Nginx", argv)
+
+
+def _workers():
+    try:
+        with open("/run/nginx.pid", encoding="utf-8") as fh:
+            master = fh.read().strip()
+        return set(subprocess.run(["pgrep", "-P", master], capture_output=True, text=True, timeout=5).stdout.split())
+    except (OSError, subprocess.SubprocessError):
+        return set()
+
+
+def reload_verified(timeout=20):
+    """Reload and wait until nginx really runs the new config. `nginx -s reload` only sends a
+    signal: when the master then can't load the files it keeps the old ones and says so nowhere
+    but in its error log. New workers are the proof that it did."""
+    if config.SIMULATE:
+        return reload_nginx()
+    before = _workers()
+    res = reload_nginx()
+    deadline = time.monotonic() + timeout
+    while res["ok"] and not _workers() - before:
+        if time.monotonic() > deadline:
+            test = test_config()
+            return StepResult("Reload Nginx", False, "nginx kept its old configuration: " + str(test.get("detail"))[-300:])
+        time.sleep(0.1)
+    return res
 
 
 def _nginx_running():
@@ -1836,6 +1943,41 @@ def ensure_listening(mapping, steps):
 # --------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------
+def _read_files(*paths):
+    out = {}
+    for p in filter(None, paths):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                out[p] = fh.read()
+        except OSError:
+            out[p] = None
+    return out
+
+
+def _roll_back(before):
+    """Put a mapping's config files back as they were. If those don't validate either, drop
+    them: one broken mapping must not block every other one."""
+    if config.SIMULATE:
+        return StepResult("Roll back config", True, "[simulated]", simulated=True)
+    def put(restore):
+        for p, content in before.items():
+            if restore and content is not None:
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            elif os.path.exists(p):
+                os.remove(p)
+    try:
+        put(True)
+        if any(c is not None for c in before.values()):
+            if test_config()["ok"]:
+                return StepResult("Roll back config", True, "the previous configuration is back")
+            put(False)
+        return StepResult("Roll back config", True, "configuration removed")
+    except OSError as exc:
+        return StepResult("Roll back config", False, str(exc))
+
+
+@_locked
 def apply_mapping(mapping, cert_bytes=None, key_bytes=None):
     steps = []
 
@@ -1859,6 +2001,7 @@ def apply_mapping(mapping, cert_bytes=None, key_bytes=None):
     # (stream.d). Remove the other form first so an app is served by exactly one.
     port = _mapping_port(mapping)
     old_conf_path = mapping.get("conf_path")
+    before = _read_files(conf_path_for(mapping["domain"], port), http_conf_path_for(mapping["domain"], port), old_conf_path)
     if mapping.get("waf_bound"):
         remove_conf(mapping["domain"], port)
         conf_path, res = write_http_conf(mapping)
@@ -1879,16 +2022,16 @@ def apply_mapping(mapping, cert_bytes=None, key_bytes=None):
         raise ProvisionError("Failed to write Nginx config", steps)
 
     # Validate before reloading.
-    res = test_config()
+    res = test_config(own=(conf_path,))
     steps.append(res)
     if not res["ok"]:
-        steps.append(remove_conf(mapping["domain"], port))
-        steps.append(remove_http_conf(mapping["domain"], port))
+        steps.append(_roll_back(before))
         raise ProvisionError("nginx -t failed; configuration rolled back", steps)
 
     res = reload_nginx()
     steps.append(res)
     if not res["ok"]:
+        steps.append(_roll_back(before))
         raise ProvisionError("Failed to reload Nginx", steps)
 
     # Reload can silently fail to bind a just-added IP — verify and, if needed,
@@ -1899,6 +2042,7 @@ def apply_mapping(mapping, cert_bytes=None, key_bytes=None):
     return steps
 
 
+@_locked
 def deprovision_mapping(mapping, delete_vlan=False, remove_cert=False,
                         remove_logs=False):
     """Tear down everything created for a mapping. Best-effort, never raises."""

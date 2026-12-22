@@ -10,7 +10,7 @@ metadata:
 spec:
   type: {{ .Values.service.type }}
   {{- if has .Values.service.type (list "LoadBalancer" "NodePort") }}
-  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ include "splitter.trafficPolicy" . }}
   {{- end }}
   {{- if and (eq .Values.service.type "LoadBalancer") .Values.service.loadBalancerIP }}
   loadBalancerIP: {{ .Values.service.loadBalancerIP }}
@@ -23,7 +23,7 @@ spec:
       {{- if and .Values.service.nodePort (has .Values.service.type (list "LoadBalancer" "NodePort")) }}
       nodePort: {{ .Values.service.nodePort }}
       {{- end }}
-{{- if and (eq .Values.mode "single") .Values.ui.enabled }}
+{{- if and (ne .Values.mode "ha") .Values.ui.enabled }}
 ---
 apiVersion: v1
 kind: Service
@@ -33,7 +33,7 @@ metadata:
   labels: {{- include "splitter.labels" . | nindent 4 }}
 spec:
   type: {{ .Values.ui.type }}
-  publishNotReadyAddresses: true      # the dashboard stays reachable even if ingress is off/unhealthy
+  publishNotReadyAddresses: {{ eq .Values.mode "single" }}      # single: the dashboard stays reachable even if ingress is off/unhealthy
   selector: {{- include "splitter.selector" . | nindent 4 }}
   ports:
     - name: ui

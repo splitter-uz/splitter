@@ -131,6 +131,7 @@ class Election(Base):
     def test_release_hands_over_immediately(self):
         states = {}
         cluster._step(); cluster.release(); self.assertFalse(cluster.is_leader())
+        cluster._step(reload=False); self.assertFalse(cluster.is_leader(), "a draining replica must not take it back")
         self.swap("b", states)
         cluster._step(reload=False); self.assertTrue(cluster.is_leader())
 
@@ -178,6 +179,43 @@ class Expose(unittest.TestCase):
         self.assertEqual(self.pick(m("b", 8081, waf_bound=True), a), 30002)
         self.assertEqual(self.pick(m("c", 8082, waf_bound=True), a), 30001)
         with self.assertRaises(ValueError): self.pick(m("s", 8081), a)
+
+    def test_failed_apply_restores_the_previous_config(self):
+        import nginx_manager as nm
+        d = tempfile.mkdtemp(); old, new = os.path.join(d, "a"), os.path.join(d, "b")
+        open(old, "w").write("v1"); before = nm._read_files(old, new, None)
+        real, sim = nm.test_config, config.SIMULATE; config.SIMULATE = False
+        try:
+            for valid in (True, False):
+                open(old, "w").write("v2"); open(new, "w").write("v2")
+                nm.test_config = lambda: {"ok": valid}
+                self.assertTrue(nm._roll_back(before)["ok"])
+                self.assertFalse(os.path.exists(new)); self.assertEqual(os.path.exists(old), valid)
+                if valid: self.assertEqual(open(old).read(), "v1")
+        finally:
+            nm.test_config, config.SIMULATE = real, sim
+
+    def test_missing_backend_does_not_block_the_others(self):
+        import nginx_manager as nm
+        d = tempfile.mkdtemp(); hosts = os.path.join(d, "hosts"); open(hosts, "w").write("127.0.0.1 localhost")
+        fail = lambda: {"ok": False, "detail": '[emerg] 1#1: host not found in upstream "gone:80" in /etc/nginx/stream.d/x.conf:6'}
+        saved = nm._nginx_t, nm.HOSTS_FILE, nm._resolves, nm.reload_nginx, os.environ.get("SPLITTER_CLUSTER")
+        nm._nginx_t = lambda: {"ok": True} if nm.unresolved_backends() else fail()
+        nm.HOSTS_FILE, nm.reload_nginx = hosts, lambda: {"ok": True}
+        try:
+            os.environ.pop("SPLITTER_CLUSTER", None)
+            self.assertFalse(nm.test_config()["ok"], "never touches the hosts file of a real host")
+            os.environ["SPLITTER_CLUSTER"] = "swarm"
+            self.assertFalse(nm.test_config(own=("/etc/nginx/stream.d/x.conf",))["ok"], "a typo in the mapping being saved")
+            self.assertEqual(nm.unresolved_backends(), [])
+            self.assertTrue(nm.test_config()["ok"]); self.assertEqual(nm.unresolved_backends(), ["gone"])
+            nm._resolves = lambda n: False; self.assertEqual(nm.recheck_unresolved(), [])
+            nm._resolves = lambda n: True; self.assertEqual(nm.recheck_unresolved(), ["gone"])
+            self.assertEqual(open(hosts).read(), "127.0.0.1 localhost\n")
+        finally:
+            nm._nginx_t, nm.HOSTS_FILE, nm._resolves, nm.reload_nginx = saved[:4]
+            os.environ.pop("SPLITTER_CLUSTER", None)
+            if saved[4]: os.environ["SPLITTER_CLUSTER"] = saved[4]
 
     def test_second_listen_is_rendered(self):
         import nginx_manager as nm

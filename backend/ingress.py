@@ -389,6 +389,8 @@ def discover_kubernetes():
             continue
         if ns == "default" and name == "kubernetes":
             continue
+        if "splitter.io/expose" in (md.get("labels") or {}):      # created by Splitter for its own mappings
+            continue
         ann = md.get("annotations") or {}
         port = _pick_port(spec.get("ports") or [], ann.get("splitter.port"))
         if not port:
@@ -723,6 +725,7 @@ def render(routes, settings):
     return "\n".join(L)
 
 
+@nm._locked
 def _apply(content):
     """Write `content` to CONF_PATH if it changed; validate + reload; roll back on
     failure. Returns (changed, ok, steps)."""
@@ -758,6 +761,7 @@ def _apply(content):
     return True, bool(rl["ok"]), steps
 
 
+@nm._locked
 def _remove_conf():
     try:
         if os.path.exists(CONF_PATH):

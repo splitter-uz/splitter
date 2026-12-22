@@ -49,8 +49,8 @@ services:
     deploy:
       replicas: 2
       # Swarm places a replica only where this much is free, so scaling too far leaves tasks
-      # "pending" instead of overloading the node (about 100 MB each with the WAF enabled).
-      resources: {reservations: {memory: 128M, cpus: "0.4"}}
+      # "pending" instead of overloading the node (about 200 MB each with the WAF enabled).
+      resources: {reservations: {memory: 256M, cpus: "0.4"}}
       placement:
         constraints: [node.role == manager]        # state and discovery use the manager API
         preferences: [{spread: node.id}]

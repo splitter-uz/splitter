@@ -1,13 +1,20 @@
 {{- $ha := eq .Values.mode "ha" -}}
+{{- $cluster := eq .Values.mode "cluster" -}}
+{{- $scaled := or $ha $cluster -}}
+{{- $ds := include "splitter.daemonset" . -}}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ ternary "DaemonSet" "Deployment" (not (empty $ds)) }}
 metadata:
   name: {{ include "splitter.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels: {{- include "splitter.labels" . | nindent 4 }}
 spec:
-  {{- if $ha }}
-  {{- if not .Values.autoscaling.enabled }}
+  {{- if $ds }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 1}
+  {{- else if $scaled }}
+  {{- if not (include "splitter.autoscaling" .) }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   strategy:
@@ -33,7 +40,7 @@ spec:
     spec:
       serviceAccountName: {{ include "splitter.sa" . }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
-      {{- if and $ha .Values.topologySpread }}
+      {{- if and $scaled (not $ds) .Values.topologySpread }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -60,6 +67,17 @@ spec:
             - {name: SPLITTER_INGRESS_CONFIG, value: /etc/splitter/ingress.json}
             - {name: SPLITTER_DATA_DIR, value: /tmp/splitter}
             {{- else }}
+            {{- if $cluster }}
+            - {name: SPLITTER_CLUSTER, value: kubernetes}
+            - {name: SPLITTER_CLUSTER_NAME, value: {{ include "splitter.fullname" . }}}
+            - {name: SPLITTER_POD_SELECTOR, value: "app.kubernetes.io/name=splitter,app.kubernetes.io/instance={{ .Release.Name }}"}
+            - {name: SPLITTER_OWNER_SERVICE, value: {{ include "splitter.fullname" . }}-ingress}
+            - {name: SPLITTER_DEFAULT_EXPOSE, value: {{ .Values.service.type | lower }}}
+            - {name: SPLITTER_NODEPORT_POLICY, value: {{ ternary "Local" "Cluster" (not (empty $ds)) }}}
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            {{- end }}
             - {name: SPLITTER_INGRESS, value: kubernetes}
             - {name: SPLITTER_INGRESS_DOMAIN, value: {{ .Values.baseDomain | quote }}}
             - {name: SPLITTER_NIC, value: auto}
@@ -71,29 +89,36 @@ spec:
             - {name: http, containerPort: 80}
             - {name: ui, containerPort: {{ .Values.ui.port }}}
           readinessProbe:
-            httpGet: {path: /healthz, port: 80}
-            periodSeconds: {{ ternary 3 5 $ha }}
+            httpGet: {{ ternary "{path: /api/cluster/replica, port: ui}" "{path: /healthz, port: 80}" $cluster }}
+            periodSeconds: {{ ternary 3 5 $scaled }}
             failureThreshold: 2
           livenessProbe:
-            httpGet: {path: {{ ternary "/api/ingress/replica" "/api/auth/status" $ha }}, port: {{ .Values.ui.port }}}
-            initialDelaySeconds: {{ ternary 20 15 $ha }}
-            periodSeconds: {{ ternary 10 20 $ha }}
+            httpGet: {path: {{ $cluster | ternary "/api/cluster/replica" (ternary "/api/ingress/replica" "/api/auth/status" $ha) }}, port: {{ .Values.ui.port }}}
+            initialDelaySeconds: {{ ternary 20 15 $scaled }}
+            periodSeconds: {{ ternary 10 20 $scaled }}
             failureThreshold: 6
           {{- if $ha }}
           lifecycle:
             preStop:
               exec: {command: [sh, -c, "sleep {{ .Values.preStopSleepSeconds }}; nginx -s quit"]}
+          {{- else if $cluster }}
+          lifecycle:
+            preStop:                 # then SIGTERM: hand over leadership, drain nginx, exit
+              exec: {command: [sleep, "{{ .Values.preStopSleepSeconds }}"]}
           {{- end }}
           resources: {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
             capabilities:
-              add: {{ ternary "[NET_BIND_SERVICE]" "[NET_BIND_SERVICE, NET_ADMIN, NET_RAW]" $ha }}
+              add: {{ ternary "[NET_BIND_SERVICE]" "[NET_BIND_SERVICE, NET_ADMIN, NET_RAW]" $scaled }}
+          {{- if not $cluster }}
           volumeMounts:
             {{- if $ha }}
             - {name: config, mountPath: /etc/splitter, readOnly: true}
             {{- else }}
             - {name: data, mountPath: /var/lib/splitter}
             {{- end }}
+          {{- end }}
+      {{- if not $cluster }}
       volumes:
         {{- if $ha }}
         - name: config
@@ -102,3 +127,4 @@ spec:
         - name: data
           persistentVolumeClaim: {claimName: {{ default (printf "%s-data" (include "splitter.fullname" .)) .Values.persistence.existingClaim }}}
         {{- end }}
+      {{- end }}
