@@ -36,17 +36,20 @@ persistence:                 # mode=single only
   storageClass: ""
   existingClaim: ""
 
-service:                     # the public entry point (MetalLB / cloud LB)
-  type: LoadBalancer
+service:                     # the public entry point
+  type: LoadBalancer         # LoadBalancer (MetalLB / cloud) | NodePort (<any node IP>:nodePort) | ClusterIP (in-cluster only)
   port: 80
-  externalTrafficPolicy: Local   # keeps the real client IP for access lists / rate limits
+  nodePort: null             # NodePort / LoadBalancer: pin the node port (30000-32767), empty = auto
+  externalTrafficPolicy: Local   # NodePort / LoadBalancer: Local keeps the real client IP for ACLs / rate limits
   loadBalancerIP: ""             # legacy field; prefer the annotation below
   annotations: {}
   #  metallb.io/loadBalancerIPs: 192.168.11.240
 
-ui:                          # mode=single only: dashboard Service (ClusterIP; use kubectl port-forward)
+ui:                          # mode=single only: dashboard Service
   enabled: true
+  type: ClusterIP            # ClusterIP (use kubectl port-forward) | NodePort | LoadBalancer
   port: 8088
+  nodePort: null
 
 metallb:                     # optional: create the address pool (MetalLB must already be installed)
   createPool: false

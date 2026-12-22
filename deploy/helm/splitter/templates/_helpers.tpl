@@ -24,5 +24,6 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- define "splitter.validate" -}}
 {{- if not (has .Values.mode (list "single" "ha")) -}}{{- fail "values.mode must be \"single\" or \"ha\"" -}}{{- end -}}
+{{- range $t := list .Values.service.type .Values.ui.type -}}{{- if not (has $t (list "ClusterIP" "NodePort" "LoadBalancer")) -}}{{- fail (printf "service/ui type %q must be ClusterIP, NodePort or LoadBalancer" $t) -}}{{- end -}}{{- end -}}
 {{- if not .Values.baseDomain -}}{{- fail "values.baseDomain is required" -}}{{- end -}}
 {{- end -}}

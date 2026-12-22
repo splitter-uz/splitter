@@ -528,7 +528,7 @@ metallb:
 | `baseDomain` | `apps.example.com` | wildcard domain: `<service>.<namespace>.<baseDomain>` |
 | `namespaces` / `accessLists` / `defaultExpose` | `{}` / `{}` / `true` | namespace policy (authoritative in `ha`; in `single` edit it on the Ingress page) |
 | `image.repository` / `image.tag` | `qobil7681/splitter` / chart `appVersion` | image to run |
-| `service.type` / `service.annotations` | `LoadBalancer` / `{}` | the public entry point (MetalLB IP pin, cloud LB options) |
+| `service.type` / `service.nodePort` / `service.annotations` | `LoadBalancer` / empty / `{}` | `LoadBalancer`, `NodePort` or `ClusterIP`; node port pin; MetalLB IP pin / cloud LB options |
 | `service.externalTrafficPolicy` | `Local` | keeps the real client IP for access lists and rate limits |
 | `persistence.size` / `.storageClass` / `.existingClaim` | `1Gi` / `""` / `""` | `single` mode data volume |
 | `ui.enabled` / `ui.port` | `true` / `8088` | dashboard Service (ClusterIP) in `single` mode |
@@ -539,6 +539,19 @@ metallb:
 - **Policy change in `ha`:** edit values and `helm upgrade` — the ConfigMap checksum rolls the pods with no dropped requests.
 - **Uninstall:** `helm uninstall splitter -n splitter-system`. The PVC (users, settings) is **kept** on purpose; delete it by hand to wipe.
 - **Check a replica:** `kubectl -n splitter-system exec deploy/<release>-splitter -- curl -s localhost:8088/api/ingress/replica`.
+
+**How to expose it**
+
+| Platform | Option | How |
+|---|---|---|
+| Kubernetes | **LoadBalancer** (default; MetalLB / cloud) | `service.type=LoadBalancer` (pin the IP with `service.annotations: {metallb.io/loadBalancerIPs: …}`) |
+| Kubernetes | **NodePort** — `<any node IP>:<nodePort>` | `--set service.type=NodePort --set service.nodePort=30080` (empty = auto port) |
+| Kubernetes | **ClusterIP** — in-cluster only (put your own LB/Ingress in front) | `--set service.type=ClusterIP` |
+| Swarm | **Node port, routing mesh** — every node answers on the port | `SPLITTER_PUBLISH_MODE=ingress SPLITTER_HTTP_PORT=80 docker stack deploy …` (default for the HA stack) |
+| Swarm | **Node port, host mode** — only nodes running a replica, real client IP | `SPLITTER_PUBLISH_MODE=host docker stack deploy …` (default for the single stack) |
+
+The dashboard Service has the same choice in single mode (`ui.type`, `ui.nodePort`); on Swarm it is published as `SPLITTER_UI_PORT` (default 8088).
+`externalTrafficPolicy: Local` (default for LoadBalancer/NodePort) and Swarm host mode keep the real client IP for access lists and rate limits; the mesh / `Cluster` policy NATs it.
 
 **Notes**
 

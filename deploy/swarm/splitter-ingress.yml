@@ -21,8 +21,10 @@ services:
       SPLITTER_NIC: auto
       SPLITTER_IP_NONLOCAL_BIND: "0"
     ports:
-      - {target: 80, published: 80, protocol: tcp, mode: host}        # the ingress
-      - {target: 8088, published: 8088, protocol: tcp, mode: host}    # dashboard (restrict with your firewall)
+      # Node ports. Defaults: host mode (real client IP). For the routing mesh (any node answers) use
+      #   SPLITTER_PUBLISH_MODE=ingress docker stack deploy ...   ; change ports with SPLITTER_HTTP_PORT / SPLITTER_UI_PORT
+      - {target: 80, published: "${SPLITTER_HTTP_PORT:-80}", protocol: tcp, mode: "${SPLITTER_PUBLISH_MODE:-host}"}      # the ingress
+      - {target: 8088, published: "${SPLITTER_UI_PORT:-8088}", protocol: tcp, mode: "${SPLITTER_PUBLISH_MODE:-host}"}    # dashboard (restrict with your firewall)
     volumes:
       - ingress-data:/var/lib/splitter
       - /var/run/docker.sock:/var/run/docker.sock                      # service discovery + attaching networks

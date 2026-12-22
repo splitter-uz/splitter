@@ -1,8 +1,14 @@
 Splitter ingress ({{ .Values.mode }} mode) installed in namespace {{ .Release.Namespace }}.
 
-1. Get the entry address (MetalLB assigns it):
+1. Entry point ({{ .Values.service.type }}):
      kubectl -n {{ .Release.Namespace }} get svc {{ include "splitter.fullname" . }}-ingress
-   Point a wildcard DNS record  *.{{ .Values.baseDomain }}  at it.
+{{- if eq .Values.service.type "NodePort" }}
+   Reach it on  http://<any-node-IP>:<NODE-PORT shown above>  (point *.{{ .Values.baseDomain }} at a node, or a load balancer in front).
+{{- else if eq .Values.service.type "ClusterIP" }}
+   In-cluster only: <release>-ingress.{{ .Release.Namespace }}.svc:{{ .Values.service.port }} (put your own LB/Ingress in front).
+{{- else }}
+   Point a wildcard DNS record  *.{{ .Values.baseDomain }}  at the EXTERNAL-IP.
+{{- end }}
 2. Services are routed as  <service>.<namespace>.{{ .Values.baseDomain }}
 {{- if eq .Values.mode "single" }}
 3. Dashboard (create the admin account on first visit):
