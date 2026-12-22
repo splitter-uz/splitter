@@ -16,6 +16,7 @@ import time
 import urllib.parse
 
 import config
+import cluster
 import docker_detect
 import docker_reconcile
 
@@ -35,7 +36,8 @@ def _reconcile_worker():
         time.sleep(0.3)          # let a burst settle
         _wake.clear()
         try:
-            docker_reconcile.run_once()
+            if cluster.is_leader():
+                docker_reconcile.run_once()
         except Exception:
             pass
 

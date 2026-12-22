@@ -11,6 +11,7 @@ window.fetch = async (...args) => {
 };
 
 let CFG = {};
+let CLUSTER = { enabled: false, exposed: {} };   // cluster mode: leader + how mappings are reachable
 let IFACES = [];
 let SETTINGS = { subinterface_enabled: false };  // tool-wide settings
 let ME = null;        // current user {username, role}
@@ -258,6 +259,8 @@ function hideStatus() {
 // --- config + interfaces ---------------------------------------------------
 async function loadConfig() {
   CFG = (await (await fetch("/api/config")).json()).config || {};
+  await loadCluster();
+  initExpose();
   $("#bind_prefix").value = CFG.bind_prefix || "24";
   const badge = $("#mode-badge");
   const base = "text-[10px] font-semibold inline-block mt-0.5 px-2 py-0.5 rounded-full ";
@@ -333,6 +336,56 @@ function onMethodChange() {
 // A mapping never creates a device now. OFF → bind the interface's existing IP
 // directly; ON → pick a managed sub-interface from the dropdown. The old
 // per-mapping create fields (#subiface-fields) are always hidden.
+const EXPOSE_LABEL = { internal: "Internal", nodeport: "Node port", loadbalancer: "Load balancer" };
+
+async function loadCluster() {
+  try {
+    const j = await (await fetch("/api/cluster")).json();
+    if (j.ok) CLUSTER = j;
+  } catch (_) { /* keep the last known state */ }
+}
+
+function initExpose() {
+  if (!CLUSTER.enabled) return;
+  const sel = $("#expose");
+  sel.innerHTML = CLUSTER.kinds.map((k) => `<option value="${k}">${EXPOSE_LABEL[k]}</option>`).join("");
+  sel.value = CLUSTER.default_expose;
+  sel.addEventListener("change", onExposeChange);
+  $("#expose-block").classList.remove("hidden");
+  onExposeChange();
+  // Single-host features don't exist for a service that runs on any node.
+  $$('[data-nettab="subinterfaces"], [data-page="firewall"], [data-maptab="fwdproxy"]').forEach((e) => { e.style.display = "none"; });
+  setInterval(async () => { await loadCluster(); if (MAPPINGS.length) paintExpose(); }, 10000);
+}
+
+function onExposeChange() {
+  const k = $("#expose").value, swarm = CLUSTER.mode === "swarm";
+  $("#expose-nodeport").classList.toggle("hidden", k !== "nodeport");
+  $("#expose-lbip").classList.toggle("hidden", k !== "loadbalancer");
+  $("#node_port").placeholder = swarm ? "automatic" : "automatic (30000-32767)";
+  $("#expose-note").textContent = {
+    internal: "Reachable only from inside the cluster, by service name.",
+    nodeport: "The port opens on every node, however many replicas run." +
+      (swarm ? " If the listen port itself isn't published by the stack, a free one from its pool is added." : ""),
+    loadbalancer: "Gets its own IP from MetalLB or the cloud, with the original port.",
+  }[k];
+}
+
+// Cell text for "where do I connect to this mapping".
+function exposeHtml(m) {
+  const e = (CLUSTER.exposed || {})[mkey(m)];
+  const kind = EXPOSE_LABEL[m.expose || CLUSTER.default_expose] || "";
+  if (!e) return `${escapeHtml(kind)}<div class="text-xs text-slate-400">:${escapeHtml(m.listen_port || 443)}</div>`;
+  return `${escapeHtml(e.address || "—")}<div class="text-xs ${e.error ? "text-red-600" : "text-slate-400"} whitespace-normal">${escapeHtml(kind)}${e.error ? " · " + escapeHtml(e.error) : ""}</div>`;
+}
+
+function paintExpose() {
+  MAPPINGS.forEach((m) => {
+    const td = document.querySelector(`[data-expose="${CSS.escape(mkey(m))}"]`);
+    if (td) td.innerHTML = exposeHtml(m);
+  });
+}
+
 function applyFormMode() {
   const on = !!SETTINGS.subinterface_enabled;
   const fields = $("#subiface-fields");
@@ -342,7 +395,8 @@ function applyFormMode() {
   // ON → bind a managed sub-interface (the picker implies its parent), so hide
   // the Parent Interface select; OFF → direct-bind needs it.
   const parent = $("#parent-iface-block");
-  if (parent) parent.classList.toggle("hidden", on);
+  if (parent) parent.classList.toggle("hidden", on || CLUSTER.enabled);
+  if (CLUSTER.enabled && pick) pick.classList.add("hidden");
   const note = $("#direct-bind-note");
   if (note) note.classList.toggle("hidden", on);
   const bi = $("#bind_ip");
@@ -1258,7 +1312,8 @@ function renderMappings() {
       <td class="px-6 py-3 font-mono">${escapeHtml(m.domain)}${disabled ? ' <span class="inline-block px-2 py-0.5 rounded-full bg-slate-200 text-slate-500 text-[10px] font-sans align-middle uppercase tracking-wide">disabled</span>' : ""}</td>
       <td class="px-6 py-3" data-health="${escapeHtml(key)}">${healthHtml(HEALTH[key])}</td>
       <td class="px-6 py-3" data-traffic="${escapeHtml(key)}"></td>
-      <td class="px-6 py-3 font-mono">${escapeHtml(ip)}<span class="text-slate-400">:${escapeHtml(m.listen_port || 443)}</span><div class="text-xs text-slate-400">${escapeHtml(m.alloc_method || "static")}${m.protocol ? " · " + escapeHtml(m.protocol) : ""}</div></td>
+      ${CLUSTER.enabled ? `<td class="px-6 py-3 font-mono" data-expose="${escapeHtml(key)}">${exposeHtml(m)}</td>`
+        : `<td class="px-6 py-3 font-mono">${escapeHtml(ip)}<span class="text-slate-400">:${escapeHtml(m.listen_port || 443)}</span><div class="text-xs text-slate-400">${escapeHtml(m.alloc_method || "static")}${m.protocol ? " · " + escapeHtml(m.protocol) : ""}</div></td>`}
       <td class="px-6 py-3 font-mono text-slate-600">${m.subiface
         ? '<span class="inline-block px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-xs">' + escapeHtml(m.subiface) + '</span>'
           + '<div class="text-xs text-slate-400">' + escapeHtml(m.mac || "") + '</div>'
@@ -1403,6 +1458,7 @@ function formData() {
   const fd = new FormData($("#map-form"));
   fd.set("backends_json", JSON.stringify(serializeBackends()));
   fd.set("locations_json", JSON.stringify(serializeLocations()));
+  if (!EDITING) fd.set("mode", FORM_INTENT_MODE);   // a new Reverse Proxy may share its port by host name
   return fd;
 }
 
@@ -1706,6 +1762,7 @@ function resetForm() {
   $("#domain").classList.remove("bg-slate-100");
   $("#edit-banner").classList.add("hidden");
   $("#apply-btn").textContent = "Save / Apply";
+  if (CLUSTER.enabled) { setVal("expose", CLUSTER.default_expose); onExposeChange(); }
   const addTitle = FORM_INTENT_MODE === "proxy" ? "Add Proxy" : "Add Stream";
   const ft = $("#form-title"); if (ft) ft.textContent = addTitle;
 }
@@ -1741,6 +1798,12 @@ function editMapping(domain, port) {
   }
   setVal("vlan_id", m.vlan_id);
   setVal("mac", m.mac);
+  if (CLUSTER.enabled) {
+    setVal("expose", m.expose || CLUSTER.default_expose);
+    setVal("node_port", m.node_port);
+    setVal("lb_ip", m.lb_ip);
+    onExposeChange();
+  }
 
   // allocation method
   const radio = document.querySelector(`input[name="alloc_method"][value="${m.alloc_method || "static"}"]`);

@@ -7,13 +7,14 @@ helm install splitter ./deploy/helm/splitter -n splitter-system --create-namespa
   --set baseDomain=apps.example.com
 ```
 
-Two modes (`mode`):
+Three modes (`mode`):
 
-| | `single` (default) | `ha` |
-|---|---|---|
-| Pods | 1, `Recreate`, PVC | `replicaCount` (HPA 2-10), `RollingUpdate`, PDB |
-| Dashboard | yes (`kubectl port-forward svc/<release>-splitter-ui 8088`) | no |
-| Policy | edited in the UI (Ingress page) | `namespaces` / `accessLists` in values -> ConfigMap (pods roll on change) |
+| | `cluster` (default) | `single` | `ha` |
+|---|---|---|---|
+| Pods | `replicaCount`, or one per node with `kind: DaemonSet`; no volume | 1, `Recreate`, PVC | `replicaCount` (HPA 2-10), `RollingUpdate`, PDB |
+| Mappings | yes, each with its own Service | in-cluster only | no |
+| Dashboard | yes | yes (`kubectl port-forward svc/<release>-splitter-ui 8088`) | no |
+| Policy | edited in the UI | edited in the UI (Ingress page) | `namespaces` / `accessLists` in values -> ConfigMap (pods roll on change) |
 
 HA example (`values-ha.yaml`):
 
@@ -34,6 +35,9 @@ service:
 
 Notes
 - A LoadBalancer provider (MetalLB or a cloud) must exist; `metallb.createPool=true` also creates an address pool.
-- `externalTrafficPolicy: Local` (default) keeps the client IP for access lists and rate limits.
+- Upgrading a `single` install: set `mode: single`. To move to `cluster`, download a backup first and restore it afterwards.
+- `mode: cluster` may read Secrets in its namespace (its state is one), so give it a namespace of its own.
+- `helm uninstall` keeps the cluster state (Secrets `<release>-state-*`); reinstalling picks it up again.
+- `externalTrafficPolicy: Local` (default for LoadBalancer and DaemonSet) keeps the client IP for access lists and rate limits.
 - The PVC is kept on `helm uninstall` (it holds users and settings); delete it by hand to wipe.
 - See `values.yaml` for every option.

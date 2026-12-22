@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.request
 
+import cluster
 import config
 import nginx_manager as nm
 import storage
@@ -209,7 +210,8 @@ def start_scheduler():
     def _loop():
         while True:
             try:
-                run_due()
+                if cluster.is_leader():
+                    run_due()
             except Exception:
                 pass
             time.sleep(60)

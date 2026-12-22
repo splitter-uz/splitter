@@ -141,13 +141,17 @@ def _is_self(m, exclude_domain, exclude_port):
     return exclude_port is None or _port(m) == int(exclude_port)
 
 
-def bind_ip_in_use(bind_ip, exclude_domain=None, exclude_port=None, listen_port=None):
+def bind_ip_in_use(bind_ip, exclude_domain=None, exclude_port=None, listen_port=None,
+                   http_domain=None):
     """Return the endpoint already using bind_ip, or None.
 
     When `listen_port` is given the clash is scoped to the exact (IP, port)
     endpoint, so several direct-bind mappings may share one interface IP as long
     as they listen on different ports. With no port it falls back to the legacy
     "IP is unique across mappings" rule used for macvlan sub-interfaces.
+
+    `http_domain` marks a Reverse Proxy mapping: nginx picks those by host name, so
+    several of them may share one endpoint as long as their domains differ.
     """
     with _lock:
         for m in _read_all().values():
@@ -160,6 +164,8 @@ def bind_ip_in_use(bind_ip, exclude_domain=None, exclude_port=None, listen_port=
             if other_ip != bind_ip and not (wild and listen_port is not None):
                 continue
             if listen_port is not None and _port(m) != int(listen_port):
+                continue
+            if http_domain and m.get("waf_bound") and m["domain"] != http_domain:
                 continue
             return f"{m['domain']}:{_port(m)}"
     return None

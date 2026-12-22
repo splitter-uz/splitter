@@ -17,6 +17,7 @@ import threading
 import time
 
 import activity
+import cluster
 import config
 import health
 import nginx_manager as nm
@@ -127,7 +128,8 @@ def start_scheduler():
     def _loop():
         while True:
             try:
-                run_once()
+                if cluster.is_leader():
+                    run_once()
             except Exception:
                 pass
             time.sleep(INTERVAL)

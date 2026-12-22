@@ -1,9 +1,9 @@
 apiVersion: v2
 name: splitter
-description: Splitter as a Kubernetes ingress (Istio/Traefik style) - routes <service>.<namespace>.<domain> to every Service, with namespace policy. Single instance with a dashboard, or stateless HA replicas.
+description: Splitter as a Kubernetes ingress (Istio/Traefik style) - routes <service>.<namespace>.<domain> to every Service, with namespace policy. One scalable service with the dashboard, a single instance with a volume, or stateless ingress-only replicas.
 type: application
-version: 0.3.1
-appVersion: "0.3.0"
+version: 0.4.0
+appVersion: "0.4.0"
 home: https://github.com/splitter-uz/splitter
 sources: [https://github.com/splitter-uz/splitter]
 keywords: [ingress, reverse-proxy, nginx, metallb, load-balancer]

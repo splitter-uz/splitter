@@ -9,16 +9,21 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.service.type }}
-  {{- if eq .Values.service.type "LoadBalancer" }}
-  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
-  {{- with .Values.service.loadBalancerIP }}
-  loadBalancerIP: {{ . }}
+  {{- if has .Values.service.type (list "LoadBalancer" "NodePort") }}
+  externalTrafficPolicy: {{ include "splitter.trafficPolicy" . }}
   {{- end }}
+  {{- if and (eq .Values.service.type "LoadBalancer") .Values.service.loadBalancerIP }}
+  loadBalancerIP: {{ .Values.service.loadBalancerIP }}
   {{- end }}
   selector: {{- include "splitter.selector" . | nindent 4 }}
   ports:
-    - {name: http, port: {{ .Values.service.port }}, targetPort: http}
-{{- if and (eq .Values.mode "single") .Values.ui.enabled }}
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      {{- if and .Values.service.nodePort (has .Values.service.type (list "LoadBalancer" "NodePort")) }}
+      nodePort: {{ .Values.service.nodePort }}
+      {{- end }}
+{{- if and (ne .Values.mode "ha") .Values.ui.enabled }}
 ---
 apiVersion: v1
 kind: Service
@@ -27,9 +32,14 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels: {{- include "splitter.labels" . | nindent 4 }}
 spec:
-  type: ClusterIP
-  publishNotReadyAddresses: true      # the dashboard stays reachable even if ingress is off/unhealthy
+  type: {{ .Values.ui.type }}
+  publishNotReadyAddresses: {{ eq .Values.mode "single" }}      # single: the dashboard stays reachable even if ingress is off/unhealthy
   selector: {{- include "splitter.selector" . | nindent 4 }}
   ports:
-    - {name: ui, port: {{ .Values.ui.port }}, targetPort: ui}
+    - name: ui
+      port: {{ .Values.ui.port }}
+      targetPort: ui
+      {{- if and .Values.ui.nodePort (has .Values.ui.type (list "LoadBalancer" "NodePort")) }}
+      nodePort: {{ .Values.ui.nodePort }}
+      {{- end }}
 {{- end }}

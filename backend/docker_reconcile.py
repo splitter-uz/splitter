@@ -12,6 +12,7 @@ import threading
 import time
 
 import activity
+import cluster
 import config
 import docker_detect
 import health
@@ -144,7 +145,7 @@ def start_scheduler():
     def _loop():
         while True:
             try:
-                if docker_detect.available():
+                if cluster.is_leader() and docker_detect.available():
                     run_once()
             except Exception:
                 pass

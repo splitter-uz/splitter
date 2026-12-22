@@ -270,3 +270,10 @@ class IngressOnly(unittest.TestCase):
         self.assertTrue(out["ingress_only"])
         self.assertNotIn("settings", out)
         self.assertNotIn("namespaces", out)
+
+
+class AutoAttach(unittest.TestCase):
+    def test_only_overlay_networks_are_attachable(self):
+        self.assertTrue(ingress._attachable({"Name": "shop_net", "Driver": "overlay", "Scope": "swarm"}))
+        for n in ({"Name": "host", "Driver": "host", "Scope": "swarm"}, {"Name": "ingress", "Driver": "overlay", "Scope": "swarm", "Ingress": True}, None):
+            self.assertFalse(ingress._attachable(n))

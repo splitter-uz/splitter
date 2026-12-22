@@ -21,7 +21,10 @@ services:
       SPLITTER_IP_NONLOCAL_BIND: "0"
       SPLITTER_DATA_DIR: /tmp/splitter
     ports:
-      - {target: 80, published: 80, protocol: tcp, mode: ingress}     # routing mesh: any node answers on :80
+      # Published on EVERY node (routing mesh). Override at deploy time:
+      #   SPLITTER_HTTP_PORT=8080 SPLITTER_PUBLISH_MODE=host docker stack deploy -c ... splitter
+      # mode=ingress: any node forwards to a replica (client IP is NATed); mode=host: only nodes running a replica, real client IP.
+      - {target: 80, published: "${SPLITTER_HTTP_PORT:-80}", protocol: tcp, mode: "${SPLITTER_PUBLISH_MODE:-ingress}"}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock                     # service discovery (managers only)
     configs:

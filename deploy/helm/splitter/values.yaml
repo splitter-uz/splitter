@@ -1,6 +1,12 @@
-# mode: "single" -> one replica with the dashboard and a persistent volume (policy edited in the UI)
-#       "ha"     -> stateless ingress-only replicas (policy from the ConfigMap below); scale freely
-mode: single
+# mode: "cluster" -> one Splitter, any number of replicas: dashboard, mappings and ingress on every
+#                    replica, no volume (state lives in a Secret, one replica is elected leader)
+#       "single"  -> one replica with a persistent volume, ingress + dashboard
+#       "ha"      -> stateless ingress-only replicas, policy from the ConfigMap below
+mode: cluster
+
+# mode=cluster only: Deployment (replicaCount pods, node ports answer on every node, client IP hidden)
+#                    DaemonSet  (one pod per node, node ports keep the real client IP)
+kind: Deployment
 
 image:
   repository: qobil7681/splitter
@@ -10,7 +16,7 @@ image:
 # Wildcard base domain: <service>.<namespace>.<baseDomain>  (point *.baseDomain at the LoadBalancer IP)
 baseDomain: apps.example.com
 
-# Policy. Used by mode=ha (ConfigMap, authoritative). In mode=single only baseDomain/provider seed the first boot;
+# Policy. Used by mode=ha (ConfigMap, authoritative). In the other modes only baseDomain/provider seed the first boot;
 # afterwards edit policy on the dashboard's Ingress page.
 defaultExpose: true
 syncInterval: 5
@@ -21,13 +27,13 @@ namespaces: {}
 #  private: {expose: true, access_list: office, rate_rps: 50}
 #  staging: {expose: false}
 
-replicaCount: 2              # mode=ha only (ignored when autoscaling.enabled)
-autoscaling:                 # mode=ha only
-  enabled: true
+replicaCount: 2              # mode=cluster (Deployment) and mode=ha; ignored when autoscaling is on
+autoscaling:                 # mode=cluster (Deployment) and mode=ha; needs metrics-server
+  enabled: null              # null = on in mode=ha, off in mode=cluster (so `kubectl scale` works)
   minReplicas: 2
   maxReplicas: 10
   targetCPUUtilizationPercentage: 70
-podDisruptionBudget:         # mode=ha only
+podDisruptionBudget:         # mode=cluster and mode=ha
   enabled: true
   minAvailable: 1
 
@@ -36,17 +42,21 @@ persistence:                 # mode=single only
   storageClass: ""
   existingClaim: ""
 
-service:                     # the public entry point (MetalLB / cloud LB)
-  type: LoadBalancer
+service:                     # the public entry point; in mode=cluster its type is also the default for new mappings
+  type: LoadBalancer         # LoadBalancer (MetalLB / cloud) | NodePort (<any node IP>:nodePort) | ClusterIP (in-cluster only)
   port: 80
-  externalTrafficPolicy: Local   # keeps the real client IP for access lists / rate limits
+  nodePort: null             # NodePort / LoadBalancer: pin the node port (30000-32767), empty = auto
+  externalTrafficPolicy: ""      # Local = real client IP, only nodes with a pod answer; Cluster = every node answers.
+                                 # empty = Local for LoadBalancer and DaemonSet, Cluster for NodePort
   loadBalancerIP: ""             # legacy field; prefer the annotation below
   annotations: {}
   #  metallb.io/loadBalancerIPs: 192.168.11.240
 
-ui:                          # mode=single only: dashboard Service (ClusterIP; use kubectl port-forward)
+ui:                          # mode=cluster and mode=single: dashboard Service
   enabled: true
+  type: ClusterIP            # ClusterIP (use kubectl port-forward) | NodePort | LoadBalancer
   port: 8088
+  nodePort: null
 
 metallb:                     # optional: create the address pool (MetalLB must already be installed)
   createPool: false
@@ -59,11 +69,11 @@ serviceAccount:
   name: ""
 
 resources:
-  requests: {cpu: 100m, memory: 128Mi}
+  requests: {cpu: 100m, memory: 256Mi}   # about 200 MB per replica with the WAF, 60 MB without
   limits: {memory: 512Mi}
 
 terminationGracePeriodSeconds: 45
-preStopSleepSeconds: 10      # mode=ha: let kube-proxy/LB drop the pod before nginx quits
+preStopSleepSeconds: 10      # mode=cluster and mode=ha: let kube-proxy/LB drop the pod before nginx quits
 topologySpread: true
 nodeSelector: {}
 tolerations: []

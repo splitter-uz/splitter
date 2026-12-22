@@ -1,4 +1,4 @@
-{{- if eq .Values.mode "ha" }}
+{{- if ne .Values.mode "single" }}
 {{- if .Values.podDisruptionBudget.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -11,7 +11,7 @@ spec:
   selector:
     matchLabels: {{- include "splitter.selector" . | nindent 6 }}
 {{- end }}
-{{- if .Values.autoscaling.enabled }}
+{{- if include "splitter.autoscaling" . }}
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler

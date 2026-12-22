@@ -67,6 +67,7 @@ RUN mkdir -p /etc/nginx/stream.d /etc/nginx/ssl /etc/nginx/acl.d \
  && chmod 755 /etc/nginx/stream.d /etc/nginx/acl.d \
  && chmod 700 /etc/nginx/ssl \
  && rm -f /etc/nginx/sites-enabled/default \
+ && sed -i 's/^http {/http {\n    # <service>.<namespace>.<domain> easily exceeds the default of 64\n    server_names_hash_bucket_size 512;\n    server_names_hash_max_size 65536;/' /etc/nginx/nginx.conf \
  && printf '\n# >>> splitter >>>\nstream {\n    include /etc/nginx/stream.d/*.conf;\n}\n# <<< splitter <<<\n' \
       >> /etc/nginx/nginx.conf
 
