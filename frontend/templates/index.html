@@ -814,6 +814,7 @@ Random — pick a backend at random; with the two option, pick 2 and use the les
                       <label class="block text-xs font-medium mb-1">Bind IP</label>
                       <select name="bind_ip" id="fp-bind-ip"
                         class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono bg-white outline-none focus:ring-2 focus:ring-emerald-500"></select>
+                      <p class="mt-1 text-[10px] text-slate-400"><span class="font-mono">0.0.0.0</span> listens on every address of this host — pair it with an access list so it isn't reachable by everyone.</p>
                     </div>
                     <div>
                       <label class="block text-xs font-medium mb-1">Port</label>
@@ -925,6 +926,44 @@ Random — pick a backend at random; with the two option, pick 2 and use the les
                   </table>
                 </div>
               </div>
+            </div>
+          </div>
+
+          <!-- API keys -->
+          <div id="apikeys-card" class="hidden mt-6 card bg-white/80 rounded-2xl shadow-sm border border-slate-200/70 overflow-hidden">
+            <div class="px-6 py-4 border-b border-slate-100">
+              <h3 class="text-sm font-semibold">API keys</h3>
+              <p class="text-xs text-slate-500 mt-0.5">Call the REST API without a browser session: send <span class="font-mono">X-API-Key: &lt;key&gt;</span> (or <span class="font-mono">Authorization: Bearer &lt;key&gt;</span>). A key acts with its owner's role. Use it in <a href="/api/docs" target="_blank" class="text-emerald-700 underline">API docs</a> via <em>Authorize</em>.</p>
+            </div>
+            <form id="apikey-form" class="px-6 py-4 flex flex-wrap items-end gap-3 border-b border-slate-100">
+              <label class="text-xs font-medium text-slate-600 flex-1 min-w-[180px]">Key name
+                <input name="name" id="apikey-name" required maxlength="40" placeholder="ci-deploy"
+                  class="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500" />
+              </label>
+              <button type="submit" class="btn-primary bg-gradient-to-br from-emerald-500 to-emerald-600 hover:from-emerald-600 hover:to-emerald-700 text-white text-sm font-semibold rounded-xl px-4 py-2 shadow-lg shadow-emerald-600/25">Create key</button>
+            </form>
+            <div id="apikey-new" class="hidden px-6 py-4 bg-amber-50 border-b border-amber-200">
+              <p class="text-xs font-medium text-amber-800 mb-2">Copy this key now — it will not be shown again.</p>
+              <div class="flex items-center gap-2">
+                <input id="apikey-new-value" readonly class="flex-1 rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm font-mono" />
+                <button type="button" id="apikey-copy" class="text-sm font-medium text-emerald-700 hover:text-emerald-900 px-3 py-2">Copy</button>
+              </div>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-sm">
+                <thead class="bg-slate-50 text-slate-500 text-xs uppercase tracking-wide">
+                  <tr>
+                    <th class="text-left px-6 py-3 font-medium">Name</th>
+                    <th class="text-left px-6 py-3 font-medium">Key</th>
+                    <th class="text-left px-6 py-3 font-medium">Owner</th>
+                    <th class="text-left px-6 py-3 font-medium">Created</th>
+                    <th class="text-left px-6 py-3 font-medium">Last used</th>
+                    <th class="px-6 py-3"></th>
+                  </tr>
+                </thead>
+                <tbody id="apikey-rows" class="divide-y divide-slate-100"></tbody>
+              </table>
+              <div id="apikey-empty" class="hidden px-6 py-8 text-center text-sm text-slate-400">No API keys yet.</div>
             </div>
           </div>
         </section>

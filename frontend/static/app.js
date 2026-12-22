@@ -77,7 +77,7 @@ function showPage(name) {
   // Always reload on every visit (not just the first) — if anything ever
   // went wrong on an earlier render, re-entering this tab should retry
   // rather than stay stuck showing whatever (or nothing) rendered before.
-  if (name === "users") loadUsers();
+  if (name === "users") { loadUsers(); loadApiKeys(); }
   // Poll host metrics + per-interface throughput only while Monitoring is open.
   if (name === "monitoring") startMonitoring();
   else stopMonitoring();
@@ -389,13 +389,24 @@ async function loadInterfaces() {
     if (i.name === CFG.nic) o.selected = true;
     sel.appendChild(o);
   }
+  sel.appendChild(allAddrsOption());
   updateIfaceInfo();
+}
+
+// "Listen on every local address" — binds 0.0.0.0 so the mapping answers on all IPs.
+function allAddrsOption() {
+  const o = document.createElement("option");
+  o.value = "0.0.0.0";
+  o.dataset.ip = "0.0.0.0";
+  o.textContent = "All addresses · 0.0.0.0";
+  return o;
 }
 
 function updateIfaceInfo() {
   const name = $("#interface").value;
   const i = IFACES.find((x) => x.name === name);
   const info = $("#iface-info");
+  if (name === "0.0.0.0") { info.textContent = "listens on every local IPv4 address"; return; }
   if (!i) { info.textContent = ""; return; }
   const a = (i.addresses || [])[0];
   info.textContent = `state ${i.state}` + (i.mac ? ` · ${i.mac}` : "") +
@@ -1902,8 +1913,9 @@ function editMapping(domain, port) {
   setVal("listen_port", m.listen_port || 443);
   reflectProtocol();                            // sync the protocol dropdown + hint
   applyTransportRules();
-  if ([...$("#interface").options].some((o) => o.value === m.interface)) {
-    $("#interface").value = m.interface;
+  const wantIface = m.bind_ip === "0.0.0.0" ? "0.0.0.0" : m.interface;
+  if ([...$("#interface").options].some((o) => o.value === wantIface)) {
+    $("#interface").value = wantIface;
     updateIfaceInfo();
   }
   setVal("vlan_id", m.vlan_id);
@@ -1921,7 +1933,7 @@ function editMapping(domain, port) {
   applyFormMode();
   const sub = $("#subiface-select");
   if (sub && SETTINGS.subinterface_enabled) {
-    const want = m.subiface_kind === "managed" ? m.subiface : m.interface;
+    const want = m.bind_ip === "0.0.0.0" ? "0.0.0.0" : (m.subiface_kind === "managed" ? m.subiface : m.interface);
     if (want && ![...sub.options].some((o) => o.value === want)) {
       const o = document.createElement("option");
       o.value = want; o.dataset.ip = m.bind_ip || "";
@@ -2970,6 +2982,12 @@ function fillSubifaceSelect() {
     });
     sel.appendChild(g);
   }
+  {
+    const g = document.createElement("optgroup");
+    g.label = "Any";
+    g.appendChild(allAddrsOption());
+    sel.appendChild(g);
+  }
   if (SUBIFACES.length) {
     const g = document.createElement("optgroup");
     g.label = "Sub-interfaces";
@@ -3428,9 +3446,8 @@ function fillFpBindIpSelect() {
       opts.push({ ip: s.bind_ip, label: `${s.bind_ip} · ${s.name}${s.vlan_id ? " · vlan " + s.vlan_id : ""}` });
     }
   });
-  sel.innerHTML = opts.length
-    ? opts.map((o) => `<option value="${escapeHtml(o.ip)}">${escapeHtml(o.label)}</option>`).join("")
-    : '<option value="">no interfaces available</option>';
+  opts.push({ ip: "0.0.0.0", label: "0.0.0.0 · all addresses" });
+  sel.innerHTML = opts.map((o) => `<option value="${escapeHtml(o.ip)}">${escapeHtml(o.label)}</option>`).join("");
   if (opts.some((o) => o.ip === cur)) sel.value = cur;
 }
 
@@ -5124,6 +5141,7 @@ async function loadMe() {
   toggleHidden("#import-btn", !admin);
   toggleHidden("#reapply-btn", !admin);
   toggleHidden("#users-card", !admin);
+  toggleHidden("#apikeys-card", !admin);
   toggleHidden("#nav-users", !admin);
   toggleHidden("#activity-card", !admin);
   toggleHidden("#nav-activity", !admin);
@@ -5358,6 +5376,60 @@ async function createUser(e) {
   } finally {
     setBtnLoading(btn, false);
   }
+}
+
+// --- API keys (admin) -------------------------------------------------------
+async function loadApiKeys() {
+  if (!isAdmin()) return;
+  const rows = $("#apikey-rows");
+  try {
+    const keys = (await (await fetch("/api/api-keys")).json()).keys || [];
+    rows.innerHTML = "";
+    $("#apikey-empty").classList.toggle("hidden", keys.length > 0);
+    for (const k of keys) {
+      const tr = document.createElement("tr");
+      tr.className = "hover:bg-slate-50";
+      tr.innerHTML = `
+        <td class="px-6 py-3">${escapeHtml(k.name)}</td>
+        <td class="px-6 py-3 font-mono text-slate-500">${escapeHtml(k.prefix)}…</td>
+        <td class="px-6 py-3 font-mono">${escapeHtml(k.owner)}</td>
+        <td class="px-6 py-3 text-slate-500">${escapeHtml(k.created.replace("T", " ").replace("Z", ""))}</td>
+        <td class="px-6 py-3 text-slate-500">${k.last_used ? escapeHtml(k.last_used.replace("T", " ").replace("Z", "")) : "never"}</td>
+        <td class="px-6 py-3 text-right"><button type="button" class="apikey-revoke text-xs font-medium text-red-600 hover:text-red-800">Revoke</button></td>`;
+      tr.querySelector(".apikey-revoke").addEventListener("click", () => revokeApiKey(k.id, k.name));
+      rows.appendChild(tr);
+    }
+  } catch (err) {
+    rows.innerHTML = `<tr><td colspan="6" class="px-6 py-4 text-sm text-red-600">Couldn't load API keys: ${escapeHtml(err.message || String(err))}</td></tr>`;
+  }
+}
+
+async function createApiKey(e) {
+  e.preventDefault();
+  const btn = $("#apikey-form").querySelector('button[type="submit"]');
+  btn.disabled = true;
+  try {
+    const j = await (await fetch("/api/api-keys", { method: "POST", body: new FormData($("#apikey-form")) })).json();
+    if (j.ok) {
+      $("#apikey-new-value").value = j.key;
+      $("#apikey-new").classList.remove("hidden");
+      $("#apikey-form").reset();
+      await loadApiKeys();
+    } else {
+      toast(j.error || "Could not create API key.", false);
+    }
+  } catch (err) {
+    toast("Request failed: " + err.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function revokeApiKey(id, name) {
+  if (!confirm(`Revoke API key "${name}"? Anything using it will stop working.`)) return;
+  const j = await (await fetch(`/api/api-keys/${encodeURIComponent(id)}`, { method: "DELETE" })).json();
+  if (j.ok) { toast("API key revoked."); $("#apikey-new").classList.add("hidden"); await loadApiKeys(); }
+  else toast(j.error || "Could not revoke API key.", false);
 }
 
 async function deleteUser(username) {
@@ -5906,6 +5978,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("#logout-btn").addEventListener("click", logout);
   $("#passwd-btn").addEventListener("click", changePassword);
   $("#user-form").addEventListener("submit", createUser);
+  $("#apikey-form").addEventListener("submit", createApiKey);
+  $("#apikey-copy").addEventListener("click", () =>
+    navigator.clipboard.writeText($("#apikey-new-value").value).then(() => toast("Key copied")).catch(() => {}));
   $("#user-check-all").addEventListener("change", (e) => toggleUserSelectAll(e.target.checked));
   $("#user-bulk-delete").addEventListener("click", deleteSelectedUsers);
   $("#activity-refresh").addEventListener("click", loadActivity);

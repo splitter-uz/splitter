@@ -33,6 +33,10 @@ META = {
     ("POST", "/api/users/<username>"): {"summary": "Change a user's password and/or role",
         "params": [("password", S, "new password (optional)", False), ("role", S, "admin | creator | viewer (optional)", False)]},
     ("DELETE", "/api/users/<username>"): {"summary": "Delete a user (the last admin is protected)"},
+    ("GET", "/api/api-keys"): {"summary": "List API keys (secrets are never returned)"},
+    ("POST", "/api/api-keys"): {"summary": "Create an API key (the secret is returned once)",
+        "params": [("name", S, "label for the key, e.g. ci-deploy", True)]},
+    ("DELETE", "/api/api-keys/<kid>"): {"summary": "Revoke an API key"},
     ("POST", "/api/account/password"): {"summary": "Change your own password",
         "params": [("current_password", S, "", True), ("new_password", S, "", True)]},
     # --- config / settings / network -----------------------------------------
@@ -201,7 +205,7 @@ META = {
 }
 
 _PUBLIC = {"/api/setup", "/api/login", "/api/auth/status"}
-_TAG_ORDER = ["auth", "users", "account", "config", "settings", "network", "interfaces", "subinterfaces", "random-mac",
+_TAG_ORDER = ["auth", "users", "api-keys", "account", "config", "settings", "network", "interfaces", "subinterfaces", "random-mac",
               "mappings", "preview", "reapply", "health", "traffic", "metrics", "nginx", "docker", "forward-proxies",
               "certs", "ssl", "access-lists", "snippets", "log-formats", "config-snippets", "error-pages",
               "logs", "activity", "waf", "firewall", "backups", "backup", "import", "system", "tools"]
@@ -285,7 +289,7 @@ def build(app):
                 ctype = "multipart/form-data" if meta.get("files") else "application/x-www-form-urlencoded"
                 op["requestBody"] = {"required": bool(required), "content": {ctype: {"schema": schema}}}
             if rule not in _PUBLIC:
-                op["security"] = [{"cookieAuth": []}]
+                op["security"] = [{"cookieAuth": []}, {"apiKeyAuth": []}, {"bearerAuth": []}]
             if "409" in (meta.get("summary") or ""):
                 op["responses"]["409"] = {"description": "In use — remove the references first", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
             paths.setdefault(rule_obj.rule.replace("<int:", "<").replace("<", "{").replace(">", "}"), {})[method.lower()] = op
@@ -295,7 +299,8 @@ def build(app):
         "openapi": "3.0.3",
         "info": {"title": TITLE, "version": VERSION,
                  "description": ("Every dashboard action is a JSON endpoint under `/api/`. Log in with `POST /api/login` "
-                                 "(form fields) and the session cookie authenticates every other call; roles are "
+                                 "(form fields) and the session cookie authenticates every other call, or send an API key (created on the Users page) "
+                                 "as `X-API-Key` / `Authorization: Bearer`; roles are "
                                  "admin, creator and viewer (viewer is read-only and receives 403 on writes). "
                                  "Requests are form-encoded (or multipart when a file is involved); responses are JSON "
                                  "with an `ok` flag, and provisioning calls also return a `steps[]` trace of what ran.")},
@@ -303,8 +308,14 @@ def build(app):
         "tags": [{"name": t, **({"description": _TAG_DESC[t]} if t in _TAG_DESC else {})} for t in ordered],
         "paths": dict(sorted(paths.items())),
         "components": {
-            "securitySchemes": {"cookieAuth": {"type": "apiKey", "in": "cookie", "name": "session",
-                                               "description": "Flask session cookie set by POST /api/login."}},
+            "securitySchemes": {
+                "cookieAuth": {"type": "apiKey", "in": "cookie", "name": "session",
+                               "description": "Flask session cookie set by POST /api/login (sent automatically by the browser; nothing to enter here)."},
+                "apiKeyAuth": {"type": "apiKey", "in": "header", "name": "X-API-Key",
+                               "description": "An API key created by an admin on the Users page. Acts with its owner's role."},
+                "bearerAuth": {"type": "http", "scheme": "bearer",
+                               "description": "The same API key, sent as `Authorization: Bearer <key>`."},
+            },
             "schemas": {
                 "Ok": {"type": "object", "properties": {"ok": {"type": "boolean", "example": True}}, "additionalProperties": True},
                 "Error": {"type": "object", "properties": {"ok": {"type": "boolean", "example": False}, "error": {"type": "string"},

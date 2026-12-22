@@ -1685,6 +1685,7 @@ def count_connections(ip, port):
     if not ip:
         return 0
     target = f"{ip}:{port}"
+    wildcard = ip == config.ALL_ADDRS   # established sockets show the real local IP
     try:
         # `state established` drops the State column, so the local address shifts
         # position — match the target as a whole token rather than by index.
@@ -1692,6 +1693,9 @@ def count_connections(ip, port):
                               capture_output=True, text=True, timeout=10)
     except Exception:
         return None
+    if wildcard:
+        return sum(1 for line in proc.stdout.splitlines()
+                   if any(c.endswith(f":{port}") for c in line.split()[2:3]))
     return sum(1 for line in proc.stdout.splitlines() if target in line.split())
 
 

@@ -151,7 +151,13 @@ def bind_ip_in_use(bind_ip, exclude_domain=None, exclude_port=None, listen_port=
     """
     with _lock:
         for m in _read_all().values():
-            if m.get("bind_ip") != bind_ip or _is_self(m, exclude_domain, exclude_port):
+            other_ip = m.get("bind_ip")
+            if _is_self(m, exclude_domain, exclude_port):
+                continue
+            # A wildcard (0.0.0.0) listener owns the port on every address, so it
+            # clashes with any other mapping on that port, and vice versa.
+            wild = config.ALL_ADDRS in (bind_ip, other_ip)
+            if other_ip != bind_ip and not (wild and listen_port is not None):
                 continue
             if listen_port is not None and _port(m) != int(listen_port):
                 continue
@@ -487,7 +493,8 @@ def fwdproxy_endpoint_conflict(bind_ip, port, exclude_name=None):
         for f in _read_fwdproxies().values():
             if f["name"] == exclude_name:
                 continue
-            if f.get("bind_ip") == bind_ip and int(f.get("listen_port") or 0) == int(port):
+            same_ip = f.get("bind_ip") == bind_ip or config.ALL_ADDRS in (f.get("bind_ip"), bind_ip)
+            if same_ip and int(f.get("listen_port") or 0) == int(port):
                 return f["name"]
     return None
 
