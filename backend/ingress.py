@@ -399,7 +399,18 @@ def discover_swarm():
 
         servers, note, missing = [], "", []
         usable = [v for v in vips if _on_mine(v.get("NetworkID"))]
-        if usable:
+        if mine is None:
+            # Splitter is on the host network, not on any overlay: VIPs are not routable
+            # from here. Use the routing mesh instead — a published port answers on
+            # 127.0.0.1 and Swarm load-balances the replicas.
+            pub = [p for p in (endpoint.get("Ports") or []) if p.get("PublishedPort")]
+            pick = next((p for p in pub if p.get("TargetPort") == port_n), pub[0] if pub else None)
+            if pick:
+                servers = [f"127.0.0.1:{pick['PublishedPort']}"]
+            else:
+                note = ("Splitter runs on the host network and this service publishes no port — publish one "
+                        "(routing mesh) or run Splitter as a Swarm service (deploy/swarm/splitter-ingress.yml)")
+        elif usable:
             servers = [f"{usable[0]['Addr'].split('/')[0]}:{port_n}"]
         elif vips:
             missing = [v["NetworkID"] for v in vips if (networks.get(v["NetworkID"]) or {}).get("Name") != "ingress"]
@@ -409,7 +420,7 @@ def discover_swarm():
         # task-level view: running count, plus pod-ish IPs for dnsrr services
         tasks = docker_detect._api_get("/tasks?filters=" + urllib.request.quote(json.dumps({"service": [name], "desired-state": ["running"]})))
         running = [t for t in tasks if (t.get("Status") or {}).get("State") == "running"]
-        if not servers and not vips:
+        if not servers and not vips and mine is not None:
             for t in running:
                 for att in t.get("NetworksAttachments") or []:
                     nid = (att.get("Network") or {}).get("ID")
