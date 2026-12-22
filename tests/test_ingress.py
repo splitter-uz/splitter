@@ -198,3 +198,75 @@ class FakeK8s(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IngressOnly(unittest.TestCase):
+    """Stateless replica mode: settings come from a declarative file, nothing is persisted."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "ingress.json")
+        self._old = (ingress.INGRESS_ONLY, ingress.CONFIG_FILE, ingress.config.ACL_CONF_DIR)
+        ingress.INGRESS_ONLY, ingress.CONFIG_FILE = True, self.path
+        ingress.config.ACL_CONF_DIR = os.path.join(self.dir, "acl.d")
+        ingress._declared.update(mtime=None, settings=None, error=None, good=False)
+
+    def tearDown(self):
+        ingress.INGRESS_ONLY, ingress.CONFIG_FILE, ingress.config.ACL_CONF_DIR = self._old
+        ingress._declared.update(mtime=None, settings=None, error=None, good=False)
+
+    def write(self, text):
+        with open(self.path, "w") as fh:
+            fh.write(text)
+        os.utime(self.path, (os.stat(self.path).st_atime, os.stat(self.path).st_mtime + 5))   # force a new mtime
+
+    def test_defaults_to_enabled_without_a_file(self):
+        self.assertTrue(ingress.get_settings()["enabled"])
+
+    def test_loads_declared_policy_and_acls(self):
+        self.write('{"base_domain":"Apps.Example.com","namespaces":{"shop":{"expose":true,"access_list":"office","rate_rps":5}},'
+                   '"access_lists":{"office":["203.0.113.0/24","198.51.100.7"]}}')
+        s = ingress.get_settings()
+        self.assertEqual(s["base_domain"], "apps.example.com")
+        self.assertEqual(s["namespaces"]["shop"], {"expose": True, "access_list": "office", "rate_rps": 5})
+        ingress._sync_declared_acls(s)
+        body = open(os.path.join(self.dir, "acl.d", "office.conf")).read()
+        self.assertIn("allow 203.0.113.0/24;", body)
+        self.assertIn("allow 198.51.100.7/32;", body)
+        self.assertTrue(body.rstrip().endswith("deny all;"))
+
+    def test_bad_edit_keeps_last_good_settings_and_reports(self):
+        self.write('{"base_domain":"good.example.com"}')
+        self.assertEqual(ingress.get_settings()["base_domain"], "good.example.com")
+        self.write('{"base_domain":"not a domain!"}')
+        self.assertEqual(ingress.get_settings()["base_domain"], "good.example.com")
+        self.assertIn("base_domain", ingress._declared["error"])
+        self.write('{"base_domain":"fixed.example.com"}')
+        self.assertEqual(ingress.get_settings()["base_domain"], "fixed.example.com")
+        self.assertIsNone(ingress._declared["error"])
+
+    def test_unknown_access_list_in_namespace_rejected(self):
+        self.write('{"namespaces":{"shop":{"access_list":"nope"}}}')
+        ingress.get_settings()
+        self.assertIn("unknown access list", ingress._declared["error"])
+
+    def test_malformed_json_is_reported_and_replica_refuses_to_serve(self):
+        self.write("{ nope")
+        ingress.get_settings()
+        self.assertTrue(ingress._declared["error"])
+        self.assertFalse(ingress._declared["good"])
+        st = ingress.sync_once()
+        self.assertIs(st["ok"], False)
+        self.assertIn("not serving", st["error"])
+        self.assertFalse(ingress.replica_status()["ok"])
+
+    def test_writes_are_refused(self):
+        with self.assertRaises(ingress.IngressError):
+            ingress.update_settings({"base_domain": "x.example.com"})
+        with self.assertRaises(ingress.IngressError):
+            ingress.set_namespace_policy("shop", {"expose": False})
+
+    def test_replica_status_has_no_settings(self):
+        out = ingress.replica_status()
+        self.assertTrue(out["ingress_only"])
+        self.assertNotIn("settings", out)
+        self.assertNotIn("namespaces", out)

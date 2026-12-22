@@ -1,0 +1,52 @@
+# Splitter as a scalable Swarm ingress (data plane only, "ingress-only" replicas).
+#
+#   docker network create --driver overlay --attachable splitter-ingress     (once)
+#   docker config create splitter-ingress-v1 deploy/swarm/ingress.json
+#   docker stack deploy -c deploy/swarm/splitter-ingress-ha.yml splitter
+#
+# Replicas are stateless: settings come from the Docker config below, discovery runs in
+# each replica. Scale with `docker service scale splitter_ingress=4`.
+# To change policy create a new config (splitter-ingress-v2), then
+#   docker service update --config-rm splitter-ingress-v1 --config-add source=splitter-ingress-v2,target=/etc/splitter/ingress.json splitter_ingress
+# Services must share a network with the ingress (put them on `splitter-ingress`, or
+# set "swarm_auto_attach": true in ingress.json to have replicas join stack networks).
+version: "3.8"
+
+services:
+  ingress:
+    image: qobil7681/splitter:latest
+    environment:
+      SPLITTER_INGRESS_ONLY: "1"
+      SPLITTER_INGRESS_CONFIG: /etc/splitter/ingress.json
+      SPLITTER_IP_NONLOCAL_BIND: "0"
+      SPLITTER_DATA_DIR: /tmp/splitter
+    ports:
+      - {target: 80, published: 80, protocol: tcp, mode: ingress}     # routing mesh: any node answers on :80
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock                     # service discovery (managers only)
+    configs:
+      - {source: ingress_config, target: /etc/splitter/ingress.json}
+    networks: [splitter-ingress]
+    cap_add: [NET_BIND_SERVICE]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 30s
+    deploy:
+      replicas: 2
+      placement:
+        constraints: [node.role == manager]       # the Docker API's service list needs a manager
+      update_config: {parallelism: 1, delay: 15s, order: start-first, failure_action: rollback}
+      rollback_config: {order: start-first}
+
+configs:
+  ingress_config:
+    name: splitter-ingress-v1
+    external: true
+
+networks:
+  splitter-ingress:
+    external: true

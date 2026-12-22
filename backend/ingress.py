@@ -75,6 +75,106 @@ class IngressError(Exception):
 
 
 # --------------------------------------------------------------------------
+# Ingress-only (stateless) mode — run N identical replicas
+#
+# SPLITTER_INGRESS_ONLY=1 turns a pod/task into a pure data-plane replica: its
+# settings come from a declarative JSON file (a Kubernetes ConfigMap / Docker
+# config mounted at SPLITTER_INGRESS_CONFIG), nothing is written to disk, no
+# user store / UI / background jobs run. Every replica discovers the cluster and
+# renders the same nginx config on its own, so replicas can be scaled freely.
+#   {"enabled": true, "provider": "kubernetes", "base_domain": "apps.example.com",
+#    "default_expose": true, "namespaces": {"shop": {"expose": true, "access_list": "office", "rate_rps": 50}},
+#    "access_lists": {"office": ["203.0.113.0/24", "198.51.100.7"]}}
+# --------------------------------------------------------------------------
+INGRESS_ONLY = os.environ.get("SPLITTER_INGRESS_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+CONFIG_FILE = os.environ.get("SPLITTER_INGRESS_CONFIG", "/etc/splitter/ingress.json")
+_declared = {"mtime": None, "settings": None, "acls": {}, "error": None, "good": False}
+
+
+def _validate(cur):
+    """Validate a full settings dict (shared by the file loader). Returns a clean copy."""
+    out = dict(DEFAULTS)
+    out["enabled"] = bool(cur.get("enabled", out["enabled"]))
+    if cur.get("provider", out["provider"]) not in PROVIDERS:
+        raise IngressError("provider must be auto, swarm or kubernetes")
+    out["provider"] = cur.get("provider", out["provider"])
+    dom = str(cur.get("base_domain", out["base_domain"])).strip().lower().strip(".")
+    if not _HOST_RE.match(dom):
+        raise IngressError("base_domain is not a valid DNS name")
+    out["base_domain"] = dom
+    out["default_expose"] = bool(cur.get("default_expose", out["default_expose"]))
+    out["swarm_auto_attach"] = bool(cur.get("swarm_auto_attach", False))
+    try:
+        port, iv = int(cur.get("http_port", out["http_port"])), int(cur.get("interval", out["interval"]))
+    except (TypeError, ValueError):
+        raise IngressError("http_port and interval must be numbers")
+    if not 1 <= port <= 65535 or not 2 <= iv <= 300:
+        raise IngressError("http_port 1-65535 and interval 2-300 required")
+    out["http_port"], out["interval"] = port, iv
+    acls = {}
+    for name, cidrs in (cur.get("access_lists") or {}).items():
+        if not _ACL_RE.match(name) or not isinstance(cidrs, list):
+            raise IngressError(f"access list {name!r} is invalid")
+        import ipaddress
+        try:
+            acls[name] = [str(ipaddress.ip_network(c, strict=False)) for c in cidrs]
+        except ValueError as exc:
+            raise IngressError(f"access list {name!r}: {exc}")
+    ns = {}
+    for name, pol in (cur.get("namespaces") or {}).items():
+        if not _NS_RE.match(name):
+            raise IngressError(f"invalid namespace name {name!r}")
+        ex = pol.get("expose", "inherit")
+        if ex not in (True, False, "inherit"):
+            raise IngressError(f"namespace {name}: expose must be true, false or \"inherit\"")
+        acl = (pol.get("access_list") or "").strip()
+        if acl and acl not in acls:
+            raise IngressError(f"namespace {name}: unknown access list {acl!r}")
+        try:
+            rps = int(pol.get("rate_rps") or 0)
+        except (TypeError, ValueError):
+            raise IngressError(f"namespace {name}: rate_rps must be a number")
+        ns[name] = {"expose": ex, "access_list": acl, "rate_rps": max(0, min(rps, 100000))}
+    out["namespaces"], out["access_lists"] = ns, acls
+    return out
+
+
+def _load_declared():
+    """Re-read the config file when it changed. A broken edit keeps the last good
+    settings and surfaces the error (a bad ConfigMap must not take ingress down)."""
+    try:
+        mtime = os.stat(CONFIG_FILE).st_mtime
+    except OSError:
+        if _declared["settings"] is None:
+            _declared.update(settings=_validate({**_env_defaults(), "enabled": True}), error=None, good=True)
+        return _declared["settings"]
+    if mtime != _declared["mtime"]:
+        try:
+            with open(CONFIG_FILE, encoding="utf-8") as fh:
+                _declared.update(settings=_validate({**_env_defaults(), "enabled": True, **json.load(fh)}), mtime=mtime, error=None, good=True)
+        except (OSError, ValueError, IngressError, AttributeError) as exc:
+            _declared.update(mtime=mtime, error=f"{CONFIG_FILE}: {exc}")
+            if _declared["settings"] is None:
+                _declared["settings"] = _validate({**_env_defaults(), "enabled": True})
+    return _declared["settings"]
+
+
+def _sync_declared_acls(settings):
+    """Materialise the declared access lists as nginx include files."""
+    os.makedirs(config.ACL_CONF_DIR, exist_ok=True)
+    for name, cidrs in (settings.get("access_lists") or {}).items():
+        body = "# Managed by Splitter (declarative ingress config)\n" + "".join(f"allow {c};\n" for c in cidrs) + "deny all;\n"
+        path = os.path.join(config.ACL_CONF_DIR, f"{name}.conf")
+        try:
+            if open(path, encoding="utf-8").read() == body:
+                continue
+        except OSError:
+            pass
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+
+
+# --------------------------------------------------------------------------
 # Settings (JSON next to the other stores; env vars give first-boot defaults)
 # --------------------------------------------------------------------------
 def _env_defaults():
@@ -97,7 +197,13 @@ def _write_settings(data):
     os.replace(tmp, SETTINGS_FILE)
 
 
+def _read_only():
+    raise IngressError("Ingress settings are declarative in this mode — edit the ConfigMap / config file (SPLITTER_INGRESS_CONFIG).")
+
+
 def get_settings():
+    if INGRESS_ONLY:
+        return dict(_load_declared())
     with _lock:
         out = _env_defaults()
         try:
@@ -111,6 +217,8 @@ def get_settings():
 
 def update_settings(patch):
     """Validate + persist the global settings. Returns the new settings."""
+    if INGRESS_ONLY:
+        _read_only()
     with _lock:
         cur = get_settings()
         if "enabled" in patch:
@@ -151,6 +259,8 @@ def update_settings(patch):
 
 def set_namespace_policy(ns, expose="inherit", access_list="", rate_rps=0):
     """expose: True / False / "inherit"."""
+    if INGRESS_ONLY:
+        _read_only()
     if not _NS_RE.match(ns or ""):
         raise IngressError("Invalid namespace name.")
     if expose not in (True, False, "inherit"):
@@ -660,6 +770,13 @@ def sync_once(force=False):
     with _sync_lock:
         settings = get_settings()
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if INGRESS_ONLY and not _declared["good"]:
+            # A replica that has never seen a valid config must not serve guessed defaults:
+            # stay un-ready (nothing listens on the ingress port) so a rolling update stalls
+            # / rolls back instead of replacing healthy replicas with a broken one.
+            STATE.update(last_run=now, ok=False, error="no valid ingress config yet — not serving",
+                         config_error=_declared["error"])
+            return STATE
         if not settings["enabled"]:
             # Keep only the catch-all (/healthz + 404) so readiness probes and load
             # balancers stay healthy while ingress is switched off.
@@ -670,7 +787,12 @@ def sync_once(force=False):
             return STATE
         try:
             provider, services = discover(settings)
-            routes, services, conflicts = build_routes(services, settings, lambda n: bool(storage.access_get(n)))
+            if INGRESS_ONLY:
+                _sync_declared_acls(settings)
+                acl_ok = lambda n: n in (settings.get("access_lists") or {})
+            else:
+                acl_ok = lambda n: bool(storage.access_get(n))
+            routes, services, conflicts = build_routes(services, settings, acl_ok)
             if provider == "swarm" and settings.get("swarm_auto_attach"):
                 need = sorted({n for sv in services if sv.get("status") in ("unreachable",) for n in sv.get("missing_nets") or []})
                 if need:
@@ -681,6 +803,7 @@ def sync_once(force=False):
             digest = hashlib.sha1(content.encode()).hexdigest()[:12]
             changed, ok, steps = _apply(content) if (force or digest != STATE.get("hash")) else (False, True, [])
             STATE.update(last_run=now, ok=ok, error=None if ok else "nginx rejected the generated config (rolled back)",
+                         config_error=_declared["error"] if INGRESS_ONLY else None,
                          provider=provider, services=services, routes=len(routes), conflicts=conflicts,
                          hash=digest if ok else STATE.get("hash"), steps=steps or STATE.get("steps", []))
             if changed:
@@ -721,7 +844,16 @@ def snapshot():
     out["namespaces"] = namespace_summary(out.get("services") or [], s)
     out["services"] = [{k: v for k, v in svc.items() if k not in ("meta", "ns_meta")} for svc in out.get("services") or []]
     out["conf_path"] = CONF_PATH
+    out["ingress_only"] = INGRESS_ONLY
     return out
+
+
+def replica_status():
+    """Small public summary for probes / `kubectl exec curl` (no settings, no secrets)."""
+    return {"ok": STATE.get("ok") is not False, "ingress_only": INGRESS_ONLY, "provider": STATE.get("provider"),
+            "routes": STATE.get("routes", 0), "services": len(STATE.get("services") or []),
+            "last_run": STATE.get("last_run"), "applied": STATE.get("applied"), "hash": STATE.get("hash"),
+            "error": STATE.get("error"), "config_error": _declared["error"] if INGRESS_ONLY else None}
 
 
 def namespace_summary(services, settings):

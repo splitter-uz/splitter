@@ -1,4 +1,4 @@
-# Splitter as a Docker Swarm ingress. Deploy on a manager:
+# Splitter as a single-instance Swarm ingress with the dashboard (for N replicas see splitter-ingress-ha.yml). Deploy on a manager:
 #   docker network create --driver overlay --attachable splitter-ingress     (once)
 #   docker stack deploy -c deploy/swarm/splitter-ingress.yml splitter
 #

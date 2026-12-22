@@ -450,6 +450,40 @@ services:
 
 ---
 
+## ☸️ Cluster ingress (Docker Swarm & Kubernetes)
+
+Splitter can be the **edge of a cluster**, like Istio/Traefik: it listens on `:80` and routes
+`<service>.<namespace>.<base-domain>` to every discovered service (Swarm: stack = namespace).
+Point a wildcard DNS record `*.apps.example.com` at it. Manage it from the **Ingress** page.
+
+| Platform | How it finds services | Upstream | Manifests |
+|---|---|---|---|
+| Kubernetes | in-cluster API (read-only RBAC) | ClusterIP (pod IPs for headless) | `deploy/kubernetes/` |
+| Docker Swarm | Docker API (`docker.sock`, manager) | service VIP, or `127.0.0.1:<published port>` when Splitter runs on the host network | `deploy/swarm/` |
+
+**Namespace policy** (Ingress page, or the ConfigMap in HA mode): expose on/off/inherit, access list, rate limit per namespace.
+System namespaces (`kube-system`, `metallb-system`, `istio-system`, `cilium`, …) are hidden unless opted in.
+
+**Per-service overrides** (Swarm labels / Kubernetes annotations): `splitter.expose` (`true|false`), `splitter.host`,
+`splitter.path`, `splitter.port` (name or number), `splitter.access-list`.
+
+**Two ways to run it**
+
+- *Single instance with the dashboard* — `deploy/kubernetes/splitter-ingress.yaml` (+ `metallb-pool.yaml` for a LAN LoadBalancer IP) or `deploy/swarm/splitter-ingress.yml`.
+- *Scalable / HA, data plane only* — `SPLITTER_INGRESS_ONLY=1`: no dashboard, no local state, settings come from a declarative file
+  (`SPLITTER_INGRESS_CONFIG`, default `/etc/splitter/ingress.json`: a ConfigMap on Kubernetes, a Docker config on Swarm). Every replica discovers
+  and renders the same config, so replicas, HPA and rolling updates are safe — `deploy/kubernetes/splitter-ingress-ha.yaml` (2+ replicas, PDB, HPA),
+  `deploy/swarm/splitter-ingress-ha.yml` (+ `ingress.json`). Edits propagate in about a minute; an invalid edit keeps the last good settings
+  (`/api/ingress/replica` shows `config_error`) and a replica that never saw a valid config stays un-ready, so a bad rollout stalls instead of taking traffic.
+
+**Notes**
+
+- On Swarm, Splitter can only reach services on networks it shares. Put services on a shared overlay, `docker service update --network-add`, or enable *auto-attach*.
+- MetalLB on a Swarm node: the speaker needs `METALLB_ML_BIND_PORT=7947` (Swarm already uses 7946).
+- Use `externalTrafficPolicy: Local` (already set) to keep the real client IP for access lists and rate limits.
+
+---
+
 ## ⚙️ Configuration
 
 <details>
@@ -639,6 +673,8 @@ On‑host state (survives redeploys):
 
 ## 🆕 What's new
 
+- **Cluster ingress** — Istio-style edge for Docker Swarm and Kubernetes (namespace policy, host/path overrides, MetalLB), plus a stateless HA mode for scaling replicas. See *Cluster ingress*.
+- **API keys & `0.0.0.0` bind** — manage keys under Users; bind a mapping to every address.
 This release adds, on top of the L4/L7 proxy, WAF, Docker backends, failover, SSL and firewall of 0.1.0:
 
 - **Snippets page** — rate limits, timeouts, log formats, error pages, config blocks and log‑rotation policies as reusable items; one picker on the mapping form and one per custom location. Per‑mapping rate‑limit / timeout / log‑format / error‑page fields are gone from the form (mappings saved earlier keep their inline values until re‑saved).

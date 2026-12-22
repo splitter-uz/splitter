@@ -1,0 +1,144 @@
+# Splitter as a scalable, highly-available ingress (data plane only).
+#
+# Every replica runs in "ingress-only" mode (SPLITTER_INGRESS_ONLY=1): no dashboard,
+# no local state, settings come from the ConfigMap below. Each replica discovers the
+# cluster by itself and renders the same nginx config, so you can scale freely
+# (replicas / HPA) and roll updates without dropping traffic.
+#
+# Changing policy = edit the ConfigMap (kubectl apply / GitOps). Replicas pick the new
+# file up within a minute (kubelet ConfigMap sync) and keep the last good settings if
+# an edit is invalid (see /api/ingress/replica -> config_error).
+#
+#   kubectl apply -f deploy/kubernetes/metallb-pool.yaml
+#   kubectl apply -f deploy/kubernetes/splitter-ingress-ha.yaml
+#
+# Use this OR splitter-ingress.yaml (single replica with the dashboard), not both.
+apiVersion: v1
+kind: Namespace
+metadata: {name: splitter-system}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: splitter, namespace: splitter-system}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: splitter-ingress}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, services, endpoints]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: splitter-ingress}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: splitter-ingress}
+subjects: [{kind: ServiceAccount, name: splitter, namespace: splitter-system}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: splitter-ingress-config, namespace: splitter-system}
+data:
+  ingress.json: |
+    {
+      "provider": "kubernetes",
+      "base_domain": "apps.example.com",
+      "default_expose": true,
+      "interval": 5,
+      "access_lists": {
+        "office": ["203.0.113.0/24"]
+      },
+      "namespaces": {
+        "shop":    {"expose": true},
+        "private": {"expose": true, "access_list": "office", "rate_rps": 50},
+        "staging": {"expose": false}
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: splitter-ingress, namespace: splitter-system}
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector: {matchLabels: {app: splitter-ingress}}
+  template:
+    metadata: {labels: {app: splitter-ingress}}
+    spec:
+      serviceAccountName: splitter
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: splitter-ingress}}
+      containers:
+        - name: splitter
+          image: qobil7681/splitter:latest
+          env:
+            - {name: SPLITTER_INGRESS_ONLY, value: "1"}
+            - {name: SPLITTER_INGRESS_CONFIG, value: /etc/splitter/ingress.json}
+            - {name: SPLITTER_IP_NONLOCAL_BIND, value: "0"}
+            - {name: SPLITTER_PORT, value: "8088"}
+            - {name: SPLITTER_DATA_DIR, value: /tmp/splitter}      # scratch only, nothing persistent
+          ports:
+            - {name: http, containerPort: 80}
+            - {name: status, containerPort: 8088}
+          readinessProbe:                          # ready once the first sync produced a valid nginx config
+            httpGet: {path: /healthz, port: 80}
+            periodSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /api/ingress/replica, port: 8088}
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 6
+          lifecycle:
+            preStop:                               # let the LB/kube-proxy drop this pod before nginx stops
+              exec: {command: [sh, -c, "sleep 10; nginx -s quit"]}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            capabilities: {add: [NET_BIND_SERVICE]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/splitter, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: splitter-ingress-config}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: splitter-ingress
+  namespace: splitter-system
+  annotations:
+    metallb.universe.tf/allow-shared-ip: splitter        # optional: share the IP with other services
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local                           # keep the real client IP (ACLs, rate limits)
+  selector: {app: splitter-ingress}
+  ports: [{name: http, port: 80, targetPort: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: splitter-ingress, namespace: splitter-system}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: splitter-ingress}}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: splitter-ingress, namespace: splitter-system}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: splitter-ingress}
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}
