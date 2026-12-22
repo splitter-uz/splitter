@@ -1,0 +1,11 @@
+{
+  "provider": "swarm",
+  "base_domain": "apps.example.com",
+  "default_expose": true,
+  "swarm_auto_attach": false,
+  "access_lists": {"office": ["203.0.113.0/24"]},
+  "namespaces": {
+    "shop":    {"expose": true},
+    "private": {"expose": true, "access_list": "office", "rate_rps": 50}
+  }
+}

@@ -397,7 +397,7 @@ app.config.update(
 # --------------------------------------------------------------------------
 # Endpoints reachable without a session (login/setup flow + static assets).
 _PUBLIC_ENDPOINTS = {
-    "login_page", "auth_status", "do_login", "do_setup", "static",
+    "login_page", "auth_status", "do_login", "do_setup", "static", "ingress_replica_status",
 }
 
 
@@ -420,6 +420,13 @@ def _current_user():
         g.api_user = auth.verify_api_key(key) if key else None
         g.via_api_key = bool(g.api_user)
     return g.api_user
+
+
+@app.before_request
+def _ingress_only_gate():
+    """Ingress-only replicas expose nothing but the status probe."""
+    if ingress.INGRESS_ONLY and request.endpoint != "ingress_replica_status":
+        return jsonify({"ok": False, "error": "ingress-only replica: no dashboard, see /api/ingress/replica"}), 404
 
 
 @app.before_request
@@ -1502,6 +1509,12 @@ def host_metrics():
 # --------------------------------------------------------------------------
 # Cluster ingress (Swarm / Kubernetes) — see ingress.py
 # --------------------------------------------------------------------------
+@app.get("/api/ingress/replica")
+def ingress_replica_status():
+    """Public, minimal: liveness/diagnostics for probes (no settings, no secrets)."""
+    return jsonify(ingress.replica_status())
+
+
 @app.get("/api/ingress")
 @require_role(*ANY_ROLE)
 def ingress_status():
@@ -3843,6 +3856,13 @@ def tools_sslcheck():
 
 if __name__ == "__main__":
     os.makedirs(config.DATA_DIR, exist_ok=True)
+    if ingress.INGRESS_ONLY:
+        # Stateless data-plane replica: only the ingress sync loop runs (no backups,
+        # access-list fetches, failover, Let's Encrypt, firewall, Docker reconcile…).
+        ingress.start_scheduler()
+        print(f" * Splitter INGRESS-ONLY replica — config: {ingress.CONFIG_FILE}")
+        app.run(host=config.HOST, port=config.PORT, debug=False)
+        raise SystemExit(0)
     backup.start_scheduler()   # automatic backups when enabled in settings
     access.ensure_builtin()    # built-in tas-ix ("tasx") access list
     access.sync_all()          # materialise acl.d snippets (self-healing on boot)
