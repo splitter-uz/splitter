@@ -41,6 +41,7 @@ import time
 import urllib.error
 import urllib.request
 
+import cluster
 import config
 import docker_detect
 import nginx_manager as nm
@@ -482,6 +483,13 @@ def attach_networks(net_ids):
         return [], str(exc)
 
 
+def _attachable(net):
+    """Only real overlay networks: attaching e.g. the predefined `host` network (a service
+    on host networking lists it as a VIP network) makes every Splitter task fail to start."""
+    net = net or {}
+    return net.get("Driver") == "overlay" and net.get("Scope") == "swarm" and not net.get("Ingress") and net.get("Name") != "ingress"
+
+
 def discover_swarm():
     if not docker_detect.swarm_active():
         raise RuntimeError("this node is not a Swarm manager")
@@ -523,7 +531,7 @@ def discover_swarm():
         elif usable:
             servers = [f"{usable[0]['Addr'].split('/')[0]}:{port_n}"]
         elif vips:
-            missing = [v["NetworkID"] for v in vips if (networks.get(v["NetworkID"]) or {}).get("Name") != "ingress"]
+            missing = [v["NetworkID"] for v in vips if _attachable(networks.get(v["NetworkID"]))]
             names = " ".join((networks.get(n) or {}).get("Name", n[:12]) for n in missing)
             note = (f"Splitter is not on network {names} — run: docker service update --network-add {names.split()[0] if names else '<net>'} "
                     f"{own_name or '<splitter-service>'}  (or enable auto-attach)") if missing else ""
@@ -793,7 +801,7 @@ def sync_once(force=False):
             else:
                 acl_ok = lambda n: bool(storage.access_get(n))
             routes, services, conflicts = build_routes(services, settings, acl_ok)
-            if provider == "swarm" and settings.get("swarm_auto_attach"):
+            if provider == "swarm" and settings.get("swarm_auto_attach") and cluster.is_leader():
                 need = sorted({n for sv in services if sv.get("status") in ("unreachable",) for n in sv.get("missing_nets") or []})
                 if need:
                     done, aerr = attach_networks(need)

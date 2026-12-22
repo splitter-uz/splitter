@@ -18,6 +18,7 @@ import os
 import threading
 import time
 
+import cluster
 import config
 import nginx_manager as nm
 import storage
@@ -198,9 +199,10 @@ def start_scheduler():
     def _loop():
         while True:
             try:
-                check_and_renew_all()
+                if cluster.is_leader():
+                    check_and_renew_all()
             except Exception:
                 pass
-            time.sleep(6 * 3600)   # renewal only fires within RENEW_WITHIN_DAYS anyway
+            time.sleep(600 if cluster.enabled() else 6 * 3600)   # a new leader must not wait 6h; renewal only fires within RENEW_WITHIN_DAYS anyway
 
     threading.Thread(target=_loop, name="letsencrypt-renewal", daemon=True).start()

@@ -1,0 +1,69 @@
+# Splitter on Docker Swarm - ONE service, any number of replicas.
+#
+#   docker network create -d overlay --attachable splitter-net                  (once)
+#   openssl rand -hex 32 | docker secret create splitter_cluster_key -          (once; keep a copy)
+#   docker stack deploy -c deploy/swarm/splitter.yml splitter
+#   docker service scale splitter_splitter=3
+#
+# Every replica serves the dashboard, all mappings and the ingress; one of them is elected
+# leader and does the writing. There is no volume: the state is kept, encrypted with the
+# key above, in the Swarm's own replicated store. A mapping with "Node port" exposure is
+# reachable on that port of EVERY node, wherever the replicas run.
+#
+# Settings (environment of `docker stack deploy`):
+#   SPLITTER_HTTP_PORT / SPLITTER_HTTPS_PORT / SPLITTER_UI_PORT    80 / 443 / 8088
+#   SPLITTER_PORT_POOL   30000-30099   opened up front for mappings, TCP and UDP
+#
+# A mapping whose listen port isn't published here (say 5432) also gets a free port of the
+# pool, like a Kubernetes NodePort - instantly, no restart. To have 5432 itself open on the
+# nodes add it to `ports:` below. Changing `ports:` of a running stack interrupts all its
+# ports for a few seconds (Docker re-creates the routing), so plan the list ahead.
+version: "3.8"
+
+services:
+  splitter:
+    image: ${SPLITTER_IMAGE:-qobil7681/splitter:latest}
+    environment:
+      SPLITTER_CLUSTER: swarm
+      SPLITTER_DEFAULT_EXPOSE: nodeport
+      SPLITTER_INGRESS: ${SPLITTER_INGRESS:-}                    # "swarm" = also route <service>.<stack>.<domain>
+      SPLITTER_INGRESS_DOMAIN: ${SPLITTER_INGRESS_DOMAIN:-apps.example.com}
+      SPLITTER_IP_NONLOCAL_BIND: "0"
+    ports:
+      - "${SPLITTER_HTTP_PORT:-80}:80"
+      - "${SPLITTER_HTTPS_PORT:-443}:443"
+      - "${SPLITTER_UI_PORT:-8088}:8088"
+      - "${SPLITTER_PORT_POOL:-30000-30099}:${SPLITTER_PORT_POOL:-30000-30099}/tcp"
+      - "${SPLITTER_PORT_POOL:-30000-30099}:${SPLITTER_PORT_POOL:-30000-30099}/udp"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    secrets: [splitter_cluster_key]
+    networks: [splitter-net]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-m", "3", "http://127.0.0.1:8088/api/cluster/replica"]
+      interval: 10s
+      timeout: 5s
+      retries: 4
+      start_period: 40s
+    stop_grace_period: 30s
+    deploy:
+      replicas: 2
+      # Swarm places a replica only where this much is free, so scaling too far leaves tasks
+      # "pending" instead of overloading the node (about 100 MB each with the WAF enabled).
+      resources: {reservations: {memory: 128M, cpus: "0.4"}}
+      placement:
+        constraints: [node.role == manager]        # state and discovery use the manager API
+        preferences: [{spread: node.id}]
+      # stop-first on purpose: start-first plus a changed port list can leave Docker's routing
+      # mesh dead for the whole service (seen on 29.6). The other replicas serve meanwhile.
+      update_config: {parallelism: 1, delay: 5s, order: stop-first, failure_action: rollback}
+      rollback_config: {parallelism: 1, order: stop-first}
+      restart_policy: {condition: any, delay: 3s}
+
+secrets:
+  splitter_cluster_key:
+    external: true
+
+networks:
+  splitter-net:
+    external: true

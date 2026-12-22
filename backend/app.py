@@ -24,11 +24,13 @@ import access
 import activity
 import auth
 import backup
+import cluster
 import config
 import docker_detect
 import docker_events
 import docker_reconcile
 import error_pages
+import expose
 import failover
 import firewall
 import health
@@ -316,6 +318,9 @@ def _unresolvable_backend_hosts(backends):
                 bad.append(host)
     return bad
 
+# Cluster mode: join and pull the shared state before anything below reads a file.
+cluster.boot()
+
 app = Flask(
     __name__,
     template_folder="../frontend/templates",
@@ -398,6 +403,7 @@ app.config.update(
 # Endpoints reachable without a session (login/setup flow + static assets).
 _PUBLIC_ENDPOINTS = {
     "login_page", "auth_status", "do_login", "do_setup", "static", "ingress_replica_status",
+    "cluster_replica_status",
 }
 
 
@@ -427,6 +433,53 @@ def _ingress_only_gate():
     """Ingress-only replicas expose nothing but the status probe."""
     if ingress.INGRESS_ONLY and request.endpoint != "ingress_replica_status":
         return jsonify({"ok": False, "error": "ingress-only replica: no dashboard, see /api/ingress/replica"}), 404
+
+
+# Things that belong to one host, not to a service that runs on any node.
+_HOST_ONLY = ("/api/subinterfaces", "/api/firewall", "/api/network/", "/api/system/reboot", "/api/forward-proxies")
+
+
+@app.before_request
+def _cluster_gate():
+    """Cluster mode: followers hand every request to the leader; the leader tracks
+    writes so the new state is durable before the caller gets an answer."""
+    if not cluster.enabled():
+        return None
+    fwd = cluster.forward(request)
+    if fwd is not None:
+        status, headers, body = fwd
+        g.cluster_forwarded = True
+        return app.response_class(body, status=status, headers=headers, direct_passthrough=True)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if request.path.startswith(_HOST_ONLY):
+            return _err("Not available in cluster mode: this setting belongs to a single host, "
+                        "while Splitter runs as a service on any node.")
+        cluster.begin_write()
+        g.cluster_write = True
+    return None
+
+
+@app.after_request
+def _cluster_publish(resp):
+    if g.pop("cluster_write", False):
+        try:
+            cluster.end_write()
+            expose.wake()
+        except Exception as exc:      # applied here, but not stored for the others
+            app.logger.error("cluster publish failed: %s", exc)
+            return app.response_class(json.dumps({
+                "ok": False, "error": f"Applied on this replica but could not be saved for the cluster: {exc}"}),
+                status=503, mimetype="application/json")
+    return resp
+
+
+@app.teardown_request
+def _cluster_write_done(_exc):
+    if g.pop("cluster_write", False):     # after_request did not run
+        try:
+            cluster.end_write()
+        except Exception:
+            pass
 
 
 @app.before_request
@@ -481,7 +534,7 @@ def _audit(action, target=None, detail=None, user=None, role=None):
         user=user or u.get("username"),
         role=role or u.get("role"),
         action=action, target=target, detail=detail,
-        ip=request.remote_addr,
+        ip=cluster.client_ip(request),
     )
 
 
@@ -1299,7 +1352,7 @@ def firewall_whoami():
     """The caller's own IP as a /32 (or /128) CIDR, for the rule form's "My IP"
     shortcut. Behind the WAF the peer address is loopback, so in that case fall
     back to the forwarding header nginx set."""
-    ip = request.remote_addr or ""
+    ip = cluster.client_ip(request) or ""
     if ip in ("127.0.0.1", "::1"):
         fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
         ip = fwd or ip
@@ -1509,6 +1562,22 @@ def host_metrics():
 # --------------------------------------------------------------------------
 # Cluster ingress (Swarm / Kubernetes) — see ingress.py
 # --------------------------------------------------------------------------
+@app.get("/api/cluster/replica")
+def cluster_replica_status():
+    """Public, minimal: which replica answered, who leads, which state it serves."""
+    st = cluster.status()
+    return jsonify({"ok": not st["error"], **st})
+
+
+@app.get("/api/cluster")
+@require_role(*ANY_ROLE)
+def cluster_status():
+    """Cluster mode, leader, and how every mapping is reachable from outside."""
+    return jsonify({"ok": True, **cluster.status(), "default_expose": expose.default_kind(),
+                    "kinds": [k for k in expose.KINDS if not (k == "loadbalancer" and cluster.MODE == "swarm")],
+                    "exposed": expose.STATUS})
+
+
 @app.get("/api/ingress/replica")
 def ingress_replica_status():
     """Public, minimal: liveness/diagnostics for probes (no settings, no secrets)."""
@@ -1942,7 +2011,7 @@ def create_mapping():
     # macvlan/VLAN/DHCP is provisioned (so the VLAN/MAC/static-IP form fields are
     # ignored). Several direct mappings may share one interface IP as long as
     # they listen on different ports.
-    subiface_enabled = storage.settings_all().get("subinterface_enabled", False)
+    subiface_enabled = storage.settings_all().get("subinterface_enabled", False) and not cluster.enabled()
 
     # --- validate core fields ------------------------------------------------
     try:
@@ -1951,7 +2020,7 @@ def create_mapping():
         # form needn't send a (valid) interface; resolve it below from the record.
         # "0.0.0.0" is the "all addresses" choice: it isn't an interface, so the
         # recorded parent falls back to the default NIC.
-        wildcard = ((form.get("subiface") if subiface_enabled else form.get("interface")) or "").strip() == config.ALL_ADDRS
+        wildcard = ((form.get("subiface") if subiface_enabled else form.get("interface")) or "").strip() == config.ALL_ADDRS or cluster.enabled()
         interface = None if subiface_enabled else (config.NIC if wildcard else clean_interface(
             form.get("interface") or config.NIC,
             allowed=allowed_ifaces or None))
@@ -1965,6 +2034,12 @@ def create_mapping():
         bind_prefix = clean_prefix(form.get("bind_prefix"), config.BIND_PREFIX)
         listen_port = clean_port(form.get("listen_port"), config.LISTEN_PORT)
         transport = clean_transport(form.get("transport"))
+        exposure = None
+        if cluster.enabled():
+            try:
+                exposure = expose.validate(form.get("expose"), form.get("node_port"), form.get("lb_ip"), listen_port)
+            except ValueError as exc:
+                raise ValidationError(str(exc))
         vlan_id = clean_vlan_id(form.get("vlan_id"))
         mac = clean_mac(form.get("mac"))           # blank => random LAA MAC
         # The bind IP is never typed on the mapping form anymore — it comes from
@@ -2048,13 +2123,21 @@ def create_mapping():
             bind_prefix = str(addrs[0].get("prefix") or bind_prefix)
             alloc_method, vlan_id, mac = "static", None, None
 
+    # A Reverse Proxy mapping is served by host name, so it may share its port with other
+    # Reverse Proxy mappings — it has to be L7 from the start for that.
+    want_l7 = bool((existing or {}).get("waf_bound"))
+    if not is_edit and (form.get("mode") or "") == "proxy" and waf.installed():
+        want_l7 = nm.waf_eligible({
+            "transport": transport, "protocol": form.get("protocol"), "sni_guard": _truthy(form.get("sni_guard")),
+            "has_cert": (form.get("ssl_mode") or "none").strip().lower() in ("upload", "selfsigned", "existing")})[0]
+
     # A mapping binds an already-existing IP, so several mappings may share it as
     # long as their listen ports differ.
     if bind_ip:
         other = storage.bind_ip_in_use(
             bind_ip, exclude_domain=orig_domain or domain,
             exclude_port=orig_port if orig_domain else listen_port,
-            listen_port=listen_port)
+            listen_port=listen_port, http_domain=domain if want_l7 else None)
         if other:
             return _err(f"Bind {bind_ip}:{listen_port} is already used by {other}")
 
@@ -2188,7 +2271,7 @@ def create_mapping():
         # Whether this app is bound to the WAF (L7 HTTP reverse proxy + ModSecurity)
         # instead of the default L4 stream proxy. Preserved across edits; toggled
         # from the WAF page's "Protected apps" list.
-        "waf_bound": bool((existing or {}).get("waf_bound")),
+        "waf_bound": want_l7,
         # Failover: which priority tier is currently active (managed by the
         # failover scheduler). Preserved across edits; None => defaults to the
         # highest-priority tier on next render.
@@ -2200,6 +2283,13 @@ def create_mapping():
         "created": (existing or {}).get("created", _now()),
         "updated": _now(),
     }
+    if exposure:
+        mapping.update(expose=exposure[0], node_port=exposure[1], lb_ip=exposure[2],
+                       extra_listen=(existing or {}).get("extra_listen"))
+        try:
+            expose.assign(mapping)
+        except ValueError as exc:
+            return _err(str(exc))
     mapping.update(lb)   # backends, lb_method, hash_*, random_two, proxy_* timeouts
     mapping.update(rate)  # rate_limit, limit_conn, proxy_download_rate, proxy_upload_rate
     mapping.update(healthcfg)  # health_check, health_path, health_scheme, health_expect
@@ -2216,7 +2306,7 @@ def create_mapping():
         return _err(
             "Backend host(s) can't be resolved: " + ", ".join(bad_hosts) + ". "
             "Use an IP:port or a DNS name that resolves. If these are Docker "
-            "containers, add them from the Docker page — Splitter resolves the "
+            "containers, add them with the 🐳 button of the backend pool — Splitter resolves the "
             "container name to its live IP for you.")
 
     try:
@@ -3062,7 +3152,49 @@ def backups_restore():
     r = result["restored"]
     _audit("backup.restore", target=source,
            detail=f"{len(r['data'])} data file(s), {len(r['ssl'])} cert file(s)")
-    return jsonify({"ok": True, "restored": r, "manifest": result["manifest"]})
+    out = {"ok": True, "restored": r, "manifest": result["manifest"]}
+    if cluster.enabled():
+        # A backup from a single host binds that host's addresses: move the mappings to
+        # "all addresses" and serve them straight away.
+        out["converted"] = _clusterise_mappings()
+        applied = _reapply()
+        out.update({k: applied[k] for k in ("applied", "failed", "results")})
+    return jsonify(out)
+
+
+def _clusterise_mappings():
+    """Rewrite single-host bind addresses. When two mappings end up on the same port the
+    first enabled one keeps it, the others are switched off. Returns what changed."""
+    changed, taken = [], {}
+    for m in sorted(storage.list_mappings(), key=lambda m: not m.get("enabled", True)):
+        port = int(m.get("listen_port") or config.LISTEN_PORT)
+        rec = {"domain": m["domain"], "port": port}
+        if m.get("bind_ip") != config.ALL_ADDRS:
+            rec["from"] = m.get("bind_ip")
+            m.update(bind_ip=config.ALL_ADDRS, subiface=None, subiface_kind="direct", alloc_method="static",
+                     vlan_id=None, vlan_iface=None, mac=None)
+        m.setdefault("expose", expose.default_kind())
+        key = (port, m.get("transport") or "tcp")
+        why = None
+        if port in expose.RESERVED:
+            why = f"port {port} is used by {expose.RESERVED[port]}"
+        elif key in taken and not (m.get("waf_bound") and taken[key].get("waf_bound") and taken[key]["domain"] != m["domain"]):
+            why = f"port {port} is already used by {taken[key]['domain']}"
+        if m.get("enabled", True) and not why:
+            try:
+                expose.assign(m)
+            except ValueError as exc:
+                why = str(exc)
+        if m.get("enabled", True):
+            if why:
+                m["enabled"] = False
+                rec["disabled"] = why
+            else:
+                taken[key] = m
+        storage.upsert(m)
+        if len(rec) > 2:
+            changed.append(rec)
+    return changed
 
 
 @app.delete("/api/backups/<name>")
@@ -3183,10 +3315,16 @@ def reapply_all():
     to make Nginx actually serve the restored mappings. Best-effort per mapping —
     one failure does not stop the rest.
     """
+    if cluster.enabled():
+        _clusterise_mappings()
+    return jsonify(_reapply())
+
+
+def _reapply():
     # Re-create managed sub-interfaces first so mappings that bind them find
     # their IP already on the host (handy after a reboot).
     sub_results = []
-    for sub in storage.subiface_list():
+    for sub in [] if cluster.enabled() else storage.subiface_list():
         steps = []
         try:
             ok = nm.provision_ip(sub, steps)
@@ -3221,9 +3359,9 @@ def reapply_all():
                             "error": str(exc), "steps": []})
     failed = sum(1 for r in results if not r["ok"])
     _audit("mappings.reapply", detail=f"{ok_count} applied, {failed} failed")
-    return jsonify({"ok": True, "applied": ok_count,
-                    "failed": failed, "results": results,
-                    "subinterfaces": sub_results})
+    return {"ok": True, "applied": ok_count,
+            "failed": failed, "results": results,
+            "subinterfaces": sub_results}
 
 
 # --------------------------------------------------------------------------
@@ -3863,16 +4001,20 @@ if __name__ == "__main__":
         print(f" * Splitter INGRESS-ONLY replica — config: {ingress.CONFIG_FILE}")
         app.run(host=config.HOST, port=config.PORT, debug=False)
         raise SystemExit(0)
+    cluster.start(app)         # leader election + state replication (cluster mode only)
+    expose.start_scheduler()   # NodePort / LoadBalancer / published ports for mappings (cluster mode only)
     backup.start_scheduler()   # automatic backups when enabled in settings
-    access.ensure_builtin()    # built-in tas-ix ("tasx") access list
-    access.sync_all()          # materialise acl.d snippets (self-healing on boot)
+    if cluster.is_leader():        # followers get these with the shared state
+        access.ensure_builtin()    # built-in tas-ix ("tasx") access list
+        access.sync_all()          # materialise acl.d snippets (self-healing on boot)
     access.start_scheduler()   # background re-fetch of auto-refreshing lists
     failover.start_scheduler() # active-passive priority failover orchestration
     logrotate.start_scheduler() # per-mapping nginx log rotation (hourly check, daily rotate)
     docker_reconcile.start_scheduler()  # keep docker-backed backends' IPs current (poll)
     docker_events.start_watcher()       # + react instantly to Docker events (Traefik-style)
     ingress.start_scheduler()           # Swarm / Kubernetes ingress discovery + :80 routing
-    firewall.sync_all()        # re-apply per-interface iptables rules (self-healing on boot)
+    if not cluster.enabled():
+        firewall.sync_all()    # re-apply per-interface iptables rules (self-healing on boot)
     le.start_scheduler()       # auto-renew Let's Encrypt certs nearing expiry
     mode = "SIMULATION (no system commands executed)" if config.SIMULATE else "LIVE"
     print(f" * Splitter starting in {mode} mode")

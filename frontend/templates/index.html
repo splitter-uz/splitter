@@ -459,6 +459,26 @@
                   </div>
                   <p id="port-ssl-hint" class="text-xs text-slate-400 -mt-2">Port 443 → TLS termination (configure a certificate below).</p>
 
+                  <!-- Cluster mode: how the platform makes the port reachable (replaces the bind address) -->
+                  <div id="expose-block" class="hidden space-y-3">
+                    <div>
+                      <label class="block text-sm font-medium mb-1">Expose<button type="button" class="info-tip" aria-label="More info" data-tip="Splitter runs as a cluster service, so a mapping listens on every replica. Choose how it is reached: inside the cluster only, on a port of every node, or on its own load balancer IP.">i</button></label>
+                      <select name="expose" id="expose"
+                        class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"></select>
+                      <p id="expose-note" class="text-xs text-slate-400 mt-1"></p>
+                    </div>
+                    <div id="expose-nodeport">
+                      <label class="block text-sm font-medium mb-1">Node port <span class="text-slate-400 font-normal">(opt)</span></label>
+                      <input name="node_port" id="node_port" type="number" min="1" max="65535" placeholder="automatic"
+                        class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none" />
+                    </div>
+                    <div id="expose-lbip">
+                      <label class="block text-sm font-medium mb-1">Load balancer IP <span class="text-slate-400 font-normal">(opt)</span></label>
+                      <input name="lb_ip" id="lb_ip" placeholder="automatic"
+                        class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none" />
+                    </div>
+                  </div>
+
                   <div id="parent-iface-block">
                     <label class="block text-sm font-medium mb-1">Parent Interface<button type="button" class="info-tip" aria-label="More info" data-tip="The host NIC (or bridge) this mapping binds on, or the parent of the sub-interface that gets created for it.">i</button></label>
                     <select name="interface" id="interface"

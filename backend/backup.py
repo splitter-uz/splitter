@@ -25,6 +25,7 @@ import threading
 import time
 import zipfile
 
+import cluster
 import config
 import storage
 
@@ -331,7 +332,7 @@ def start_scheduler():
     def _loop():
         while True:
             try:
-                if _due(schedule_config()):
+                if cluster.is_leader() and _due(schedule_config()):
                     run_scheduled()
             except Exception:
                 pass

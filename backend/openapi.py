@@ -39,6 +39,8 @@ META = {
                    ("default_expose", B, "expose namespaces with no explicit policy", False), ("swarm_auto_attach", B, "Swarm: let Splitter add stack networks to its own service (rolls the task once per network)", False), ("http_port", I, "default 80", False), ("interval", I, "poll seconds, 2–300", False)]},
     ("POST", "/api/ingress/namespaces/<ns>"): {"summary": "Set a namespace/stack policy",
         "params": [("expose", S, "true | false | inherit", False), ("access_list", S, "access list name (optional)", False), ("rate_rps", I, "requests/second per client IP, 0 = off", False)]},
+    ("GET", "/api/cluster"): {"summary": "Cluster mode: leader, state generation and how each mapping is exposed"},
+    ("GET", "/api/cluster/replica"): {"summary": "Replica status (public, minimal — for probes)"},
     ("GET", "/api/ingress/replica"): {"summary": "Ingress replica status (public, minimal — for probes)"},
     ("POST", "/api/ingress/refresh"): {"summary": "Re-discover services and re-apply now"},
     ("GET", "/api/ingress/config"): {"summary": "Preview the nginx config discovery would generate"},
