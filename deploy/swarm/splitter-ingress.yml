@@ -1,0 +1,41 @@
+# Splitter as a Docker Swarm ingress. Deploy on a manager:
+#   docker network create --driver overlay --attachable splitter-ingress     (once)
+#   docker stack deploy -c deploy/swarm/splitter-ingress.yml splitter
+#
+# Splitter discovers every Swarm service and routes
+#   <service>.<stack>.<SPLITTER_INGRESS_DOMAIN>  ->  that service (via its VIP).
+# It can only reach services on networks it is attached to:
+#   * the shared `splitter-ingress` overlay below — put your services on it, or
+#   * add a stack's network to the `networks:` list of the splitter service
+#     (docker service update --network-add <stack>_<net> splitter_splitter), or
+#   * tick "attach stack networks automatically" on the Ingress page and Splitter does
+#     that for you (the task rolls once per new network).
+version: "3.8"
+
+services:
+  splitter:
+    image: qobil7681/splitter:latest
+    environment:
+      SPLITTER_INGRESS: swarm
+      SPLITTER_INGRESS_DOMAIN: apps.example.com      # <- your wildcard domain
+      SPLITTER_NIC: auto
+      SPLITTER_IP_NONLOCAL_BIND: "0"
+    ports:
+      - {target: 80, published: 80, protocol: tcp, mode: host}        # the ingress
+      - {target: 8088, published: 8088, protocol: tcp, mode: host}    # dashboard (restrict with your firewall)
+    volumes:
+      - ingress-data:/var/lib/splitter
+      - /var/run/docker.sock:/var/run/docker.sock                      # service discovery + attaching networks
+    networks: [splitter-ingress]
+    cap_add: [NET_ADMIN, NET_RAW]
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]                            # the Docker API's service list needs a manager
+
+networks:
+  splitter-ingress:
+    external: true
+
+volumes:
+  ingress-data:

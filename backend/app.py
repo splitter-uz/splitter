@@ -32,6 +32,7 @@ import error_pages
 import failover
 import firewall
 import health
+import ingress
 import letsencrypt as le
 import metrics
 import net_detect
@@ -1496,6 +1497,72 @@ def backend_health():
 def host_metrics():
     """Current host resource usage: CPU, memory, storage and network."""
     return jsonify({"ok": True, "metrics": metrics.snapshot()})
+
+
+# --------------------------------------------------------------------------
+# Cluster ingress (Swarm / Kubernetes) — see ingress.py
+# --------------------------------------------------------------------------
+@app.get("/api/ingress")
+@require_role(*ANY_ROLE)
+def ingress_status():
+    """Settings, discovered services (with policy status) and namespaces."""
+    return jsonify({"ok": True, **ingress.snapshot()})
+
+
+@app.post("/api/ingress/settings")
+@require_role("admin")
+def ingress_update_settings():
+    form = request.form
+    patch = {}
+    for key in ("provider", "base_domain", "http_port", "interval"):
+        if key in form:
+            patch[key] = form.get(key)
+    for key in ("enabled", "default_expose", "swarm_auto_attach"):
+        if key in form:
+            patch[key] = _truthy(form.get(key))
+    try:
+        settings = ingress.update_settings(patch)
+    except ingress.IngressError as exc:
+        return _err(str(exc))
+    _audit("ingress.settings", detail=", ".join(f"{k}={v}" for k, v in patch.items()))
+    state = ingress.sync_once(force=True)
+    return jsonify({"ok": True, "settings": settings, "sync_ok": state.get("ok"), "error": state.get("error")})
+
+
+@app.post("/api/ingress/namespaces/<ns>")
+@require_role("admin")
+def ingress_namespace_policy(ns):
+    form = request.form
+    expose = (form.get("expose") or "inherit").strip().lower()
+    expose = {"true": True, "on": True, "1": True, "false": False, "off": False, "0": False}.get(expose, expose)
+    try:
+        pol = ingress.set_namespace_policy(ns, expose, form.get("access_list"), form.get("rate_rps"))
+    except ingress.IngressError as exc:
+        return _err(str(exc))
+    _audit("ingress.namespace", target=ns, detail=f"expose={pol['expose']} acl={pol['access_list'] or '-'} rate={pol['rate_rps']}")
+    state = ingress.sync_once(force=True)
+    return jsonify({"ok": True, "policy": pol, "sync_ok": state.get("ok"), "error": state.get("error")})
+
+
+@app.post("/api/ingress/refresh")
+@require_role("admin", "creator")
+def ingress_refresh():
+    """Re-discover and re-apply now."""
+    state = ingress.sync_once(force=True)
+    return jsonify({"ok": state.get("ok") is not False, **ingress.snapshot()})
+
+
+@app.get("/api/ingress/config")
+@require_role("admin", "creator")
+def ingress_preview_config():
+    """The nginx config the current discovery would produce (not applied)."""
+    settings = ingress.get_settings()
+    try:
+        _p, services = ingress.discover(settings)
+    except Exception as exc:                      # noqa: BLE001
+        return _err(str(exc), code=503)
+    routes, _s, _c = ingress.build_routes(services, settings, lambda n: bool(storage.access_get(n)))
+    return jsonify({"ok": True, "config": ingress.render(routes, settings), "routes": len(routes)})
 
 
 @app.get("/api/nginx/status")
@@ -3784,6 +3851,7 @@ if __name__ == "__main__":
     logrotate.start_scheduler() # per-mapping nginx log rotation (hourly check, daily rotate)
     docker_reconcile.start_scheduler()  # keep docker-backed backends' IPs current (poll)
     docker_events.start_watcher()       # + react instantly to Docker events (Traefik-style)
+    ingress.start_scheduler()           # Swarm / Kubernetes ingress discovery + :80 routing
     firewall.sync_all()        # re-apply per-interface iptables rules (self-healing on boot)
     le.start_scheduler()       # auto-renew Let's Encrypt certs nearing expiry
     mode = "SIMULATION (no system commands executed)" if config.SIMULATE else "LIVE"

@@ -262,7 +262,7 @@ the pool follows the containers in real time.
 **Creating a mapping**
 
 1. **Log in** (create the admin on first run).
-2. Pick **Stream** or **Reverse Proxy** (or start from the **Docker** page to pick containers).
+2. Pick **Stream** or **Reverse Proxy** — Docker containers / Swarm services are picked right in the form's backend pool (the 🐳 button).
 3. **Domain** — e.g. `site4.example.com`, and the listen port.
 4. **Bind target** — a physical interface (binds its existing IP) or a managed sub‑interface (dedicated IP).
 5. **Backend pool** — one or more `host:port`, or containers from the grid. Two or more backends reveal the load‑balancing and failover options.
@@ -436,7 +436,7 @@ services:
       - splitter-acl:/etc/nginx/acl.d           # access-list snippets
       - splitter-confd:/etc/nginx/conf.d        # WAF / L7 app blocks
       - splitter-logs:/var/log/splitter         # per-mapping nginx logs
-      - /var/run/docker.sock:/var/run/docker.sock:ro   # powers the Docker page
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # powers the Docker/Swarm backend picker and the Swarm ingress
       - /etc/resolv.conf:/etc/resolv.conf       # edit the REAL host DNS
       - /etc/hosts:/etc/hosts                   # edit the REAL host hosts file
     restart: unless-stopped
@@ -632,7 +632,7 @@ On‑host state (survives redeploys):
 - **`bind() … (99: Cannot assign requested address)`** — the bind IP wasn't fully up. Ensure `sysctl net.ipv4.ip_nonlocal_bind` prints `1`.
 - **A change "didn't take"** — after `git pull`, run `sudo systemctl restart splitter` (native) or `docker compose up -d --build` (Docker) to load new code.
 - **An apply returns 500** — `journalctl -u splitter -f` (or `docker compose logs -f`) logs the failing step; the UI's *Provisioning Steps* panel shows the same.
-- **Docker page is empty / hidden** — Splitter couldn't reach the Docker Engine socket. `docker-compose.yml` mounts `/var/run/docker.sock` read‑only by default; if you removed that line, or run natively, make sure the process has read access to `/var/run/docker.sock`.
+- **No containers in the 🐳 picker** — Splitter couldn't reach the Docker Engine socket. `docker-compose.yml` mounts `/var/run/docker.sock` read‑only by default; if you removed that line, or run natively, make sure the process has read access to `/var/run/docker.sock`.
 </details>
 
 ---

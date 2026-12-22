@@ -1,0 +1,126 @@
+# Splitter as a cluster ingress (Istio/Traefik style) — apply with:
+#   kubectl apply -f deploy/kubernetes/splitter-ingress.yaml
+#
+# It runs one Pod that discovers every Service in the cluster through the API
+# (read-only RBAC below), listens on :80 and routes
+#   <service>.<namespace>.<SPLITTER_INGRESS_DOMAIN>  ->  that Service.
+# A LoadBalancer Service exposes it; with MetalLB (see metallb-pool.yaml) it gets
+# a LAN IP. The dashboard (8088) stays ClusterIP — use `kubectl port-forward`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: splitter-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: splitter
+  namespace: splitter-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: splitter-ingress
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "services", "endpoints"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: splitter-ingress
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: splitter-ingress
+subjects:
+  - kind: ServiceAccount
+    name: splitter
+    namespace: splitter-system
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: splitter-data
+  namespace: splitter-system
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: splitter
+  namespace: splitter-system
+  labels: {app: splitter}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate            # one writer for the data volume
+  selector:
+    matchLabels: {app: splitter}
+  template:
+    metadata:
+      labels: {app: splitter}
+    spec:
+      serviceAccountName: splitter
+      containers:
+        - name: splitter
+          image: qobil7681/splitter:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: SPLITTER_INGRESS, value: "kubernetes"}
+            - {name: SPLITTER_INGRESS_DOMAIN, value: "apps.example.com"}   # <- your wildcard domain
+            - {name: SPLITTER_NIC, value: "auto"}
+            - {name: SPLITTER_IP_NONLOCAL_BIND, value: "0"}
+          ports:
+            - {name: http, containerPort: 80}
+            - {name: ui, containerPort: 8088}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 80}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /api/auth/status, port: 8088}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          securityContext:
+            capabilities:
+              add: ["NET_BIND_SERVICE", "NET_ADMIN", "NET_RAW"]
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/splitter}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: splitter-data}
+---
+# The public entry point. `type: LoadBalancer` is what MetalLB (or a cloud) fulfils.
+apiVersion: v1
+kind: Service
+metadata:
+  name: splitter-ingress
+  namespace: splitter-system
+  # annotations:
+  #   metallb.io/loadBalancerIPs: 192.168.11.240     # pin a specific address
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local        # keep the real client IP (needed for access lists)
+  selector: {app: splitter}
+  ports:
+    - {name: http, port: 80, targetPort: 80}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: splitter-ui
+  namespace: splitter-system
+spec:
+  type: ClusterIP
+  publishNotReadyAddresses: true      # the dashboard stays reachable even if ingress is off/unhealthy
+  selector: {app: splitter}
+  ports:
+    - {name: ui, port: 8088, targetPort: 8088}

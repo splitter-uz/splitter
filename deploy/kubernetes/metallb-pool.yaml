@@ -1,0 +1,19 @@
+# MetalLB address pool (L2 mode). Install MetalLB first:
+#   kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.14.9/config/manifests/metallb-native.yaml
+# then edit the range to FREE addresses on your LAN and apply this file.
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: splitter-pool
+  namespace: metallb-system
+spec:
+  addresses:
+    - 192.168.11.240-192.168.11.245
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: splitter-l2
+  namespace: metallb-system
+spec:
+  ipAddressPools: [splitter-pool]
