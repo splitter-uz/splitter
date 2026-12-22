@@ -12,7 +12,7 @@ Swagger UI at /api/docs.
 import re
 
 TITLE = "Splitter API"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # (METHOD, rule) -> {summary, params: [(name, type, description, required)],
 #                    query: [...], files: [...], tags: [...]}
