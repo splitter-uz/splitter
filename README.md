@@ -491,8 +491,54 @@ System namespaces (`kube-system`, `metallb-system`, `istio-system`, `cilium`, �
   `deploy/swarm/splitter-ingress-ha.yml` (+ `ingress.json`). Edits propagate in about a minute; an invalid edit keeps the last good settings
   (`/api/ingress/replica` shows `config_error`) and a replica that never saw a valid config stays un-ready, so a bad rollout stalls instead of taking traffic.
 
-**Helm (Kubernetes)** — `helm install splitter ./deploy/helm/splitter -n splitter-system --create-namespace --set baseDomain=apps.example.com`
-(add `--set mode=ha` for the scalable stateless mode; policy then comes from `namespaces`/`accessLists` in values). See `deploy/helm/splitter/README.md`.
+### Helm chart (Kubernetes)
+
+The chart lives in `deploy/helm/splitter` (needs Helm 3 and a LoadBalancer provider such as MetalLB).
+
+```bash
+# single instance with the dashboard
+helm install splitter ./deploy/helm/splitter -n splitter-system --create-namespace \
+  --set baseDomain=apps.example.com
+
+# scalable, stateless HA replicas — policy comes from values
+helm upgrade --install splitter ./deploy/helm/splitter -n splitter-system --create-namespace -f values-ha.yaml
+```
+
+```yaml
+# values-ha.yaml
+mode: ha
+baseDomain: apps.example.com
+replicaCount: 2                      # ignored while autoscaling.enabled (HPA 2-10 by default)
+accessLists:
+  office: ["203.0.113.0/24"]
+namespaces:
+  shop:    {expose: true}
+  private: {expose: true, access_list: office, rate_rps: 50}
+  staging: {expose: false}
+service:
+  annotations: {metallb.io/loadBalancerIPs: 192.168.11.240}
+metallb:
+  createPool: true                   # optional: also create the MetalLB address pool
+  addresses: ["192.168.11.240-192.168.11.245"]
+```
+
+| Value | Default | Meaning |
+|---|---|---|
+| `mode` | `single` | `single` = 1 pod + dashboard + PVC · `ha` = stateless replicas, ConfigMap policy, HPA, PDB |
+| `baseDomain` | `apps.example.com` | wildcard domain: `<service>.<namespace>.<baseDomain>` |
+| `namespaces` / `accessLists` / `defaultExpose` | `{}` / `{}` / `true` | namespace policy (authoritative in `ha`; in `single` edit it on the Ingress page) |
+| `image.repository` / `image.tag` | `qobil7681/splitter` / chart `appVersion` | image to run |
+| `service.type` / `service.annotations` | `LoadBalancer` / `{}` | the public entry point (MetalLB IP pin, cloud LB options) |
+| `service.externalTrafficPolicy` | `Local` | keeps the real client IP for access lists and rate limits |
+| `persistence.size` / `.storageClass` / `.existingClaim` | `1Gi` / `""` / `""` | `single` mode data volume |
+| `ui.enabled` / `ui.port` | `true` / `8088` | dashboard Service (ClusterIP) in `single` mode |
+| `autoscaling.*` / `podDisruptionBudget.*` | HPA 2–10 @ 70% CPU / `minAvailable: 1` | `ha` mode only |
+| `resources`, `nodeSelector`, `tolerations`, `affinity`, `extraEnv` | | usual pod settings |
+
+- **Dashboard (single):** `kubectl -n splitter-system port-forward svc/<release>-splitter-ui 8088:8088`, then create the admin account.
+- **Policy change in `ha`:** edit values and `helm upgrade` — the ConfigMap checksum rolls the pods with no dropped requests.
+- **Uninstall:** `helm uninstall splitter -n splitter-system`. The PVC (users, settings) is **kept** on purpose; delete it by hand to wipe.
+- **Check a replica:** `kubectl -n splitter-system exec deploy/<release>-splitter -- curl -s localhost:8088/api/ingress/replica`.
 
 **Notes**
 
@@ -712,6 +758,7 @@ On‑host state (survives redeploys):
 
 - **☸️ Cluster ingress for Kubernetes and Docker Swarm** — Splitter listens on `:80` and routes `<service>.<namespace>.<domain>` to every discovered service (Swarm: stack = namespace). Namespace **policy** (expose / access list / rate limit), per‑service label/annotation overrides, MetalLB‑ready manifests, a new **Ingress** page. One generated nginx file, validated and rolled back on failure.
 - **📈 Scalable HA mode** — `SPLITTER_INGRESS_ONLY=1` runs stateless replicas from a ConfigMap / Docker config (RollingUpdate, PDB, HPA; start‑first updates with rollback on Swarm). Verified under load with no failed requests while scaling, rolling and editing config.
+- **⎈ Helm chart** — `deploy/helm/splitter` installs the Kubernetes ingress in `single` or `ha` mode from one `values.yaml`.
 - **🔑 API keys** — create/revoke on the Users page, use via `X-API-Key` or `Authorization: Bearer`; shown in Swagger's *Authorize*.
 - **🌐 `0.0.0.0` bind** — choose "all addresses" for mappings and forward proxies.
 - **🐳 Docker picking lives in the mapping form** — the standalone Docker page is gone; Docker‑backed mappings show in the normal Map lists.
