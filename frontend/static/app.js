@@ -34,11 +34,6 @@ const canEdit = () => ME && (ME.role === "admin" || ME.role === "creator");
 // address a specific mapping in the API.
 const mkey = (m) => `${m.domain}:${m.listen_port || 443}`;
 
-// A mapping is "Docker-managed" once any backend in its pool is a
-// docker_container reference (the only way one gets tagged that way is
-// through the Docker page's own container picker) — these live on the
-// Docker page's own list, not Map's Stream/Reverse Proxy tables.
-const isDockerMapping = (m) => (m.backends || []).some((b) => b && typeof b === "object" && b.docker_container);
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) =>
@@ -46,7 +41,7 @@ function escapeHtml(s) {
 }
 
 // --- page navigation -------------------------------------------------------
-const PAGES = ["map", "users", "activity", "logs", "monitoring", "livemap", "network", "docker", "tools", "ssl", "backup", "waf", "firewall", "snippets"];
+const PAGES = ["map", "users", "activity", "logs", "monitoring", "livemap", "network", "tools", "ssl", "backup", "waf", "firewall", "snippets", "ingress"];
 // Pages whose data is loaded lazily on first visit (see showPage).
 const PAGE_LOADED = new Set();
 function showPage(name) {
@@ -56,6 +51,8 @@ function showPage(name) {
   if (MAP_TABS.includes(name)) { requestedTab = name; name = "map"; }
   // Error Pages moved into the Snippets page — old #errorpages links still land there.
   if (name === "errorpages") { SNIP_TAB = "errorpages"; name = "snippets"; }
+  // The standalone Docker page is gone — Docker backends are picked in the mapping form.
+  if (name === "docker") name = "map";
   if (!PAGES.includes(name)) name = "map";
   history.replaceState(null, "", "#" + (name === "map" ? MAP_MODE : name));
   PAGES.forEach((p) => {
@@ -71,7 +68,7 @@ function showPage(name) {
   if (name === "ssl") loadSslCerts();
   if (name === "firewall") loadFirewall();
   if (name === "snippets") startSnippets();
-  if (name === "docker") loadDocker();
+  if (name === "ingress") startIngress(); else stopIngress();
   if (name === "map") startMapPage(requestedTab || MAP_MODE);
   else stopTrafficPolling();
   // Always reload on every visit (not just the first) — if anything ever
@@ -157,116 +154,16 @@ function showMapTab(name) {
 // you were browsing (FORM_INTENT_MODE tracks where a *new* mapping should
 // land; it does not move you off the tab you clicked Edit from).
 //
-// The Docker page's "Configure mapping" flow reuses this SAME form element —
-// rather than a second copy of it — by relocating it in the DOM into the
-// Docker page's own slot instead of navigating to Map (see
-// dockerShowMappingForm()). MAPPING_FORM_SOURCE remembers which page it's
-// currently parked in, so hideMappingForm()/apply()'s post-save navigation
-// return it to the right place either way.
-let MAPPING_FORM_SOURCE = "map";   // "map" | "docker"
-
 function showMappingForm() {
-  MAPPING_FORM_SOURCE = "map";
   loadSnippetCatalog();
-  const home = $("#mappanel-mappings"), form = $("#mapping-form-view");
-  if (home && form && form.parentElement !== home) home.appendChild(form);
-  const dslot = $("#docker-form-slot"); if (dslot) dslot.classList.add("hidden");
   $("#mapping-list-view").classList.add("hidden");
   $("#mapping-form-view").classList.remove("hidden");
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 function hideMappingForm() {
-  if (MAPPING_FORM_SOURCE === "docker") { dockerHideMappingForm(); return; }
   $("#mapping-form-view").classList.add("hidden");
   $("#mapping-list-view").classList.remove("hidden");
-}
-
-// Docker-page equivalent of showMappingForm()/hideMappingForm() — same shared
-// #mapping-form-view element, relocated into the Docker page's own slot so
-// selecting containers and configuring the mapping never leaves that page.
-// Which of the Docker page's two mutually-exclusive views is showing: its
-// "Managed mappings" list (default), or the mapping form (tracked separately
-// via MAPPING_FORM_SOURCE, since the form is shared with Map — "New
-// Stream"/"New Proxy" opens it directly; there's no separate container-picker
-// step, see dockerNewMapping()). dockerSyncView() is the one place that
-// decides visibility from this state, so every entry point (tab switch,
-// New button, form open/close) stays consistent instead of each toggling
-// classes on its own.
-function dockerSyncView() {
-  const isForm = MAPPING_FORM_SOURCE === "docker";
-  const hasMappings = MAPPINGS.filter(isDockerMapping)
-    .some((m) => !!m.waf_bound === (DOCKER_TAB === "proxy"));
-
-  const slot = $("#docker-form-slot"); if (slot) slot.classList.toggle("hidden", !isForm);
-  const card = $("#docker-mappings-card"); if (card) card.classList.toggle("hidden", !(!isForm && hasMappings));
-  const emptyCta = $("#docker-new-empty"); if (emptyCta) emptyCta.classList.toggle("hidden", !(!isForm && !hasMappings));
-}
-
-// "+ New Stream"/"+ New Proxy" open the real mapping form directly — no
-// standalone container-discovery step in between. Docker containers are
-// picked from within the form's own Backends section instead (see
-// renderBackendDockerGrid() / the per-row picker in addBackendRow()).
-function dockerNewMapping() {
-  FORM_INTENT_MODE = DOCKER_TAB;
-  resetForm();
-  dockerShowMappingForm();
-}
-
-function dockerShowMappingForm() {
-  MAPPING_FORM_SOURCE = "docker";
-  loadSnippetCatalog();
-  const slot = $("#docker-form-slot"), form = $("#mapping-form-view");
-  if (slot && form) slot.appendChild(form);
-  if (form) form.classList.remove("hidden");
-  dockerSyncView();
-  window.scrollTo({ top: 0, behavior: "smooth" });
-}
-
-function dockerHideMappingForm() {
-  MAPPING_FORM_SOURCE = "map";
-  loadDocker();   // fresh container list + managed-mappings list
-}
-
-// The Docker page's own list of mappings it created — kept out of Map's
-// Stream/Reverse Proxy tables entirely (see isDockerMapping()), and further
-// split by kind (Stream vs Reverse Proxy) to match whichever tab is active,
-// same as Map's own table does for MAP_MODE. Re-rendered whenever the
-// mapping list reloads (loadMappings()), whether or not the Docker page
-// happens to be the visible one right now — same pattern renderMappings()
-// already uses for Map's own table.
-function renderDockerMappingsList() {
-  const rows = $("#docker-mapping-rows");
-  if (!rows) return;
-  const all = MAPPINGS.filter(isDockerMapping);
-  const setText = (id, v) => { const e = $("#" + id); if (e) e.textContent = v; };
-  setText("docker-tab-count-stream", all.filter((m) => !m.waf_bound).length);
-  setText("docker-tab-count-proxy", all.filter((m) => !!m.waf_bound).length);
-
-  const list = all.filter((m) => !!m.waf_bound === (DOCKER_TAB === "proxy"));
-  setText("docker-stat-total", list.length);
-  setText("docker-stat-backends", list.reduce((n, m) => n + (m.backends || []).length, 0));
-
-  rows.innerHTML = list.map((m) => {
-    const names = (m.backends || []).map((b) => (b && b.docker_container) || backendLabel(b)).join(", ");
-    const port = m.listen_port || 443;
-    return `
-      <tr class="hover:bg-slate-50">
-        <td class="px-6 py-3 font-mono">${escapeHtml(m.domain)}${m.enabled === false ? ' <span class="inline-block px-2 py-0.5 rounded-full bg-slate-200 text-slate-500 text-[10px] font-sans align-middle uppercase tracking-wide">disabled</span>' : ""}
-          <div class="text-xs text-slate-400 font-sans">:${escapeHtml(port)}</div></td>
-        <td class="px-6 py-3 font-mono text-xs text-slate-600">🐳 ${escapeHtml(names)}</td>
-        <td class="px-6 py-3 font-mono text-xs text-slate-500">${escapeHtml(m.bind_ip || "(dhcp)")}</td>
-        <td class="px-6 py-3 text-right whitespace-nowrap">
-          ${canEdit() ? `<button data-domain="${escapeHtml(m.domain)}" data-port="${port}" class="docker-map-edit text-xs font-medium text-emerald-700 hover:text-emerald-900 mr-3">Edit</button>` : ""}
-          ${isAdmin() ? `<button data-domain="${escapeHtml(m.domain)}" data-port="${port}" class="docker-map-del text-xs font-medium text-red-600 hover:text-red-800">Delete</button>` : ""}
-        </td>
-      </tr>`;
-  }).join("");
-  rows.querySelectorAll(".docker-map-edit").forEach((b) =>
-    b.addEventListener("click", () => editMapping(b.dataset.domain, b.dataset.port)));
-  rows.querySelectorAll(".docker-map-del").forEach((b) =>
-    b.addEventListener("click", () => del(b.dataset.domain, b.dataset.port)));
-  dockerSyncView();
 }
 
 function toast(message, ok = true) {
@@ -496,12 +393,11 @@ function splitHostPort(server) {
 }
 
 // ==========================================================================
-// Docker page — discover containers and build a mapping (auto-reconciling
-// container backends). See docker_detect.py / docker_reconcile.py.
+// Docker backends — containers / Swarm services picked inside the mapping form
+// (auto-reconciling container backends). See docker_detect.py / docker_reconcile.py.
 // ==========================================================================
 let DOCKER_CONTAINERS = [];       // containers (standalone) OR services (swarm)
 let DOCKER_SWARM = false;         // swarm-manager mode?
-let DOCKER_TAB = "stream";        // which mapping kind selected containers become
 
 // First usable port for a container (exposed port) or service (published port).
 function dockerFirstPort(name) {
@@ -511,75 +407,9 @@ function dockerFirstPort(name) {
   return (p && typeof p === "object") ? (p.published || "") : p;
 }
 
-// Reveal the Docker nav item only when the daemon socket is reachable.
-async function refreshDockerNav() {
-  const nav = $("#nav-docker");
-  if (!nav) return;
-  try {
-    const j = await (await fetch("/api/docker/status")).json();
-    nav.classList.toggle("hidden", !j.available);
-    const c = $("#nav-docker-count");
-    if (c) c.textContent = j.count || 0;
-  } catch (_e) {
-    nav.classList.add("hidden");
-  }
-}
-
-// Which kind of mapping ("Configure mapping →") hands the selected
-// containers off as — mirrors the Map page's own Stream/Reverse Proxy tabs.
-function showDockerTab(name) {
-  if (name !== "stream" && name !== "proxy") name = "stream";
-  DOCKER_TAB = name;
-  $$(".docker-tab").forEach((btn) => {
-    const active = btn.dataset.dockertab === name;
-    btn.classList.toggle("bg-white", active);
-    btn.classList.toggle("border-slate-200", active);
-    btn.classList.toggle("text-emerald-700", active);
-    btn.classList.toggle("shadow-sm", active);
-    btn.classList.toggle("text-slate-500", !active);
-    btn.classList.toggle("border-transparent", !active);
-  });
-  const isProxy = name === "proxy";
-  const kindLabel = isProxy ? "Reverse Proxy" : "Stream";
-  const setText = (id, v) => { const e = $("#" + id); if (e) e.textContent = v; };
-  setText("docker-mappings-title", kindLabel + " mappings");
-  setText("docker-new-btn-label", "New " + kindLabel);
-  setText("docker-new-btn-empty-label", "+ New " + kindLabel);
-  setText("docker-new-empty-text", `No ${kindLabel} mappings created from Docker yet.`);
-  renderDockerMappingsList();
-}
-
-async function loadDocker() {
-  const unavail = $("#docker-unavailable");
-  renderDockerMappingsList();   // also syncs the view (list/form) via dockerSyncView()
-  try {
-    const st = await (await fetch("/api/docker/status")).json();
-    if (!st.available) throw new Error("Docker unavailable");
-    DOCKER_SWARM = !!st.swarm;
-    // Swarm managers list SERVICES (by name, routing-mesh published port);
-    // standalone hosts list CONTAINERS.
-    const url = DOCKER_SWARM ? "/api/docker/services" : "/api/docker/containers";
-    const j = await (await fetch(url)).json();
-    if (!j.ok) throw new Error(j.error || "Docker query failed");
-    unavail.classList.add("hidden");
-    DOCKER_CONTAINERS = DOCKER_SWARM ? (j.services || []) : (j.containers || []);
-    _dockerListLoaded = true;
-    const hdr = $("#docker-mode-note");
-    if (hdr) hdr.textContent = DOCKER_SWARM
-      ? "Swarm manager — showing services (routing-mesh published port; the swarm load-balances replicas)."
-      : "Standalone Docker — showing running containers.";
-    const c = $("#nav-docker-count"); if (c) c.textContent = DOCKER_CONTAINERS.length;
-  } catch (e) {
-    DOCKER_CONTAINERS = [];
-    unavail.classList.remove("hidden");
-  }
-}
-
 // Lazily populate DOCKER_CONTAINERS for the per-backend-row Docker picker
-// (see addBackendRow()) when it's opened from a context that never visited
-// the Docker page — the mapping form is shared with Map, which doesn't fetch
-// this on its own. A no-op once already loaded; doesn't touch any
-// Docker-page-specific UI (unlike loadDocker()), since it may run from Map.
+// (see addBackendRow()) the first time the picker is opened. A no-op once already loaded; doesn't touch any
+// UI; it runs from the mapping form.
 let _dockerListLoaded = false;
 async function ensureDockerContainersLoaded() {
   if (_dockerListLoaded) return;
@@ -1295,7 +1125,6 @@ async function loadMappings() {
   updateStats(MAPPINGS);
   loadSslCount();   // TLS Certs stat comes from the cert registry, not mappings
   renderMappings();
-  renderDockerMappingsList();
   if (livemapVisible()) renderRouteMap();   // keep the routing map in sync
   loadHealth();   // fill in the health column (non-blocking)
 }
@@ -1317,9 +1146,6 @@ function animateCount(el, to) {
 }
 
 function updateStats(list) {
-  // Docker-managed mappings live entirely on the Docker page's own list now —
-  // never counted or shown in Map's Stream/Reverse Proxy tables.
-  list = list.filter((m) => !isDockerMapping(m));
   const modeList = list.filter((m) => !!m.waf_bound === (MAP_MODE === "proxy"));
   const backends = modeList.reduce((n, m) =>
     n + (m.backends || (m.backend ? [m.backend] : [])).length, 0);
@@ -1333,10 +1159,10 @@ function updateStats(list) {
 
 // The sidebar "Map" badge is the combined count across all three tabs —
 // refreshed whenever either the mappings list or the forward-proxy list
-// changes. Excludes Docker-managed mappings, which aren't part of Map anymore.
+// changes.
 function updateMapNavBadge() {
   const e = $("#nav-count-map");
-  if (e) animateCount(e, MAPPINGS.filter((m) => !isDockerMapping(m)).length + FWDPROXIES.length);
+  if (e) animateCount(e, MAPPINGS.length + FWDPROXIES.length);
 }
 
 // Re-apply the Stream/Proxy header text + button labels for the current
@@ -1405,7 +1231,7 @@ let MAP_PAGE = 1;
 
 function renderMappings() {
   const q = ($("#search")?.value || "").trim().toLowerCase();
-  const modeList = MAPPINGS.filter((m) => !isDockerMapping(m) && !!m.waf_bound === (MAP_MODE === "proxy"));
+  const modeList = MAPPINGS.filter((m) => !!m.waf_bound === (MAP_MODE === "proxy"));
   const full = q ? modeList.filter((m) => (m.domain || "").toLowerCase().includes(q)) : modeList;
   // Clamp the current page to the available range (e.g. after deletes/filtering).
   const pages = Math.max(1, Math.ceil(full.length / MAP_PAGE_SIZE));
@@ -1643,15 +1469,10 @@ async function apply(e) {
       showStatus("success", editing ? "Mapping updated" : "Mapping applied",
                  `${j.mapping.domain} is live.`);
       resetForm();
-      const fromDocker = MAPPING_FORM_SOURCE === "docker";
       let finalMode = editing ? FORM_INTENT_MODE : "stream";
       if (wantsProxy) finalMode = (await tryBindWaf(j.mapping.domain, j.mapping.listen_port)) ? "proxy" : "stream";
       await loadMappings();
-      // A mapping created from the Docker page stays there — Map's Stream/
-      // Reverse Proxy tabs are just where it shows up afterward, not where
-      // this flow navigates to.
-      if (fromDocker) dockerHideMappingForm();
-      else showPage(finalMode);
+      showPage(finalMode);
     } else {
       showStatus("error", "Couldn't apply mapping",
                  j.error || "The host rejected the request. Check the step log for the failing command.");
@@ -2018,7 +1839,7 @@ function editMapping(domain, port) {
   $("#edit-banner").classList.remove("hidden");
   $("#apply-btn").textContent = "Update";
   const ft = $("#form-title"); if (ft) ft.textContent = "Update Mapping";
-  if (isDockerMapping(m)) { DOCKER_TAB = FORM_INTENT_MODE; dockerShowMappingForm(); } else showMappingForm();
+  showMappingForm();
 }
 
 // --- auth / current user ---------------------------------------------------
@@ -5104,6 +4925,122 @@ async function saveSchedule() {
   } catch (e) { toast(String(e.message || e), false); }
 }
 
+// --- Ingress (Swarm / Kubernetes) -------------------------------------------
+let _ingTimer = null, _ingReady = false, _ingFormDirty = false;
+const ING_STATUS_STYLE = {
+  exposed: "bg-emerald-100 text-emerald-700", "no-endpoints": "bg-amber-100 text-amber-700",
+  hidden: "bg-slate-100 text-slate-500", unreachable: "bg-red-100 text-red-700",
+  conflict: "bg-red-100 text-red-700", invalid: "bg-red-100 text-red-700",
+};
+
+function startIngress() {
+  if (!_ingReady) {
+    _ingReady = true;
+    $("#ing-form").addEventListener("submit", saveIngressSettings);
+    $("#ing-form").addEventListener("input", () => { _ingFormDirty = true; });
+    $("#ing-refresh").addEventListener("click", () => loadIngress(true));
+    $("#ing-preview").addEventListener("click", previewIngress);
+  }
+  if (typeof loadAccessLists === "function") loadAccessLists().then(() => loadIngress());
+  else loadIngress();
+  stopIngress();
+  _ingTimer = setInterval(() => loadIngress(), 5000);
+}
+function stopIngress() { if (_ingTimer) { clearInterval(_ingTimer); _ingTimer = null; } }
+
+async function loadIngress(force) {
+  try {
+    const j = force
+      ? await (await fetch("/api/ingress/refresh", { method: "POST" })).json()
+      : await (await fetch("/api/ingress")).json();
+    renderIngress(j);
+  } catch (err) { $("#ing-status").textContent = "Couldn't load ingress: " + err.message; }
+}
+
+function renderIngress(j) {
+  const s = j.settings || {};
+  const admin = isAdmin();
+  if (!_ingFormDirty) {
+    $("#ing-enabled").checked = !!s.enabled; $("#ing-provider").value = s.provider || "auto";
+    $("#ing-domain").value = s.base_domain || ""; $("#ing-port").value = s.http_port || 80;
+    $("#ing-interval").value = s.interval || 5; $("#ing-default-expose").checked = s.default_expose !== false;
+    $("#ing-auto-attach").checked = !!s.swarm_auto_attach;
+  }
+  toggleHidden("#ing-settings-card", !admin);
+  const routes = j.routes || 0, svcs = j.services || [];
+  $("#ing-status").textContent = !s.enabled ? "Ingress is off." :
+    `${j.provider_resolved || "no provider"} · ${routes} route(s) from ${svcs.length} service(s)` + (j.last_run ? ` · synced ${j.last_run.replace("T", " ").replace("Z", " UTC")}` : "");
+  const err = $("#ing-error");
+  err.textContent = j.error || ""; err.classList.toggle("hidden", !j.error);
+  const badge = $("#nav-ingress-count");
+  badge.textContent = routes; badge.classList.toggle("hidden", !s.enabled);
+
+  const nsRows = $("#ing-ns-rows"); nsRows.innerHTML = "";
+  const namespaces = j.namespaces || [];
+  $("#ing-ns-empty").classList.toggle("hidden", namespaces.length > 0);
+  for (const n of namespaces) {
+    const p = n.policy || {};
+    const tr = document.createElement("tr"); tr.className = "hover:bg-slate-50";
+    const acls = ["", ...(typeof ACCESS_LISTS !== "undefined" ? ACCESS_LISTS.map((a) => a.name) : [])];
+    tr.innerHTML = `
+      <td class="px-4 py-2 font-mono">${escapeHtml(n.name)}${n.system ? ' <span class="text-[10px] text-slate-400">system</span>' : ""}</td>
+      <td class="px-4 py-2 text-slate-600">${n.exposed}/${n.services}</td>
+      <td class="px-4 py-2"><select class="ns-expose rounded-lg border border-slate-300 px-2 py-1 text-xs bg-white" ${admin ? "" : "disabled"}>
+        <option value="inherit"${p.expose === "inherit" ? " selected" : ""}>inherit (${n.effective_expose ? "on" : "off"})</option>
+        <option value="true"${p.expose === true ? " selected" : ""}>expose</option>
+        <option value="false"${p.expose === false ? " selected" : ""}>hide</option></select></td>
+      <td class="px-4 py-2"><select class="ns-acl rounded-lg border border-slate-300 px-2 py-1 text-xs bg-white" ${admin ? "" : "disabled"}>
+        ${acls.map((a) => `<option value="${escapeHtml(a)}"${a === (p.access_list || "") ? " selected" : ""}>${a ? escapeHtml(a) : "none"}</option>`).join("")}</select></td>
+      <td class="px-4 py-2"><input type="number" min="0" class="ns-rate w-20 rounded-lg border border-slate-300 px-2 py-1 text-xs font-mono" value="${p.rate_rps || 0}" ${admin ? "" : "disabled"} /></td>
+      <td class="px-4 py-2 text-right">${admin ? '<button type="button" class="ns-save text-xs font-medium text-emerald-700 hover:text-emerald-900">Apply</button>' : ""}</td>`;
+    const btn = tr.querySelector(".ns-save");
+    if (btn) btn.addEventListener("click", () => saveIngressNamespace(n.name, tr));
+    nsRows.appendChild(tr);
+  }
+
+  const rows = $("#ing-svc-rows"); rows.innerHTML = "";
+  $("#ing-svc-empty").classList.toggle("hidden", svcs.length > 0);
+  for (const v of svcs) {
+    const tr = document.createElement("tr"); tr.className = "hover:bg-slate-50";
+    const route = (v.hosts || []).map((h) => escapeHtml(h) + (v.path && v.path !== "/" ? escapeHtml(v.path) : "")).join("<br>");
+    tr.innerHTML = `
+      <td class="px-4 py-2 font-mono text-slate-600">${escapeHtml(v.namespace)}</td>
+      <td class="px-4 py-2 font-mono">${escapeHtml(v.name)}</td>
+      <td class="px-4 py-2 font-mono text-xs">${v.status === "hidden" ? '<span class="text-slate-400">—</span>' : route}</td>
+      <td class="px-4 py-2 font-mono text-xs text-slate-500">${escapeHtml((v.servers || []).join(", ") || "—")}</td>
+      <td class="px-4 py-2 text-slate-600">${v.ready ?? 0}/${v.total ?? 0}</td>
+      <td class="px-4 py-2"><span class="inline-block px-2 py-0.5 rounded-full text-xs ${ING_STATUS_STYLE[v.status] || ""}" title="${escapeHtml(v.reason || "")}">${escapeHtml(v.status)}</span>${v.reason ? `<div class="text-[10px] text-slate-400 mt-0.5">${escapeHtml(v.reason)}</div>` : ""}</td>`;
+    rows.appendChild(tr);
+  }
+}
+
+async function saveIngressSettings(e) {
+  e.preventDefault();
+  const fd = new FormData($("#ing-form"));
+  fd.set("enabled", $("#ing-enabled").checked ? "1" : "0");
+  fd.set("default_expose", $("#ing-default-expose").checked ? "1" : "0");
+  fd.set("swarm_auto_attach", $("#ing-auto-attach").checked ? "1" : "0");
+  const j = await (await fetch("/api/ingress/settings", { method: "POST", body: fd })).json();
+  if (j.ok) { _ingFormDirty = false; toast(j.sync_ok === false ? "Saved, but nginx rejected the config: " + (j.error || "") : "Ingress settings applied."); loadIngress(); }
+  else toast(j.error || "Could not save settings.", false);
+}
+
+async function saveIngressNamespace(name, tr) {
+  const fd = new FormData();
+  fd.append("expose", tr.querySelector(".ns-expose").value);
+  fd.append("access_list", tr.querySelector(".ns-acl").value);
+  fd.append("rate_rps", tr.querySelector(".ns-rate").value || "0");
+  const j = await (await fetch(`/api/ingress/namespaces/${encodeURIComponent(name)}`, { method: "POST", body: fd })).json();
+  if (j.ok) { toast(`Policy for ${name} applied.`); loadIngress(); } else toast(j.error || "Could not save policy.", false);
+}
+
+async function previewIngress() {
+  const card = $("#ing-preview-card");
+  const j = await (await fetch("/api/ingress/config")).json();
+  $("#ing-preview-out").textContent = j.ok ? j.config : (j.error || "Preview failed.");
+  card.classList.remove("hidden");
+}
+
 // Null-safe classList.toggle — loadMe() runs once at startup and gates the
 // rest of the boot sequence (later awaits in DOMContentLoaded, including the
 // showPage() call that loads whichever page/tab the URL hash points at); one
@@ -5132,8 +5069,6 @@ async function loadMe() {
   $$(".nav-jump").forEach((b) => b.classList.toggle("hidden", !editor));
   toggleHidden("#export-btn", !editor);
   toggleHidden("#bulk-export", !editor);
-  toggleHidden("#docker-new-btn", !editor);
-  toggleHidden("#docker-new-btn-empty", !editor);
   toggleHidden("#fp-create-card", !editor);
   toggleHidden("#ssl-create-col", !editor);
   toggleHidden("#acl-create-card", !editor);
@@ -5952,13 +5887,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   $$(".nav-jump-snippets").forEach((b) => b.addEventListener("click", () => showPage("snippets")));
   $("#ssl_forced").addEventListener("change", syncHstsUI);
   $("#hsts_enabled").addEventListener("change", syncHstsUI);
-  // Docker page
-  const dr = $("#docker-refresh"); if (dr) dr.addEventListener("click", loadDocker);
-  $$(".docker-tab").forEach((b) => b.addEventListener("click", () => showDockerTab(b.dataset.dockertab)));
-  const dnb = $("#docker-new-btn"); if (dnb) dnb.addEventListener("click", dockerNewMapping);
-  const dnbe = $("#docker-new-btn-empty"); if (dnbe) dnbe.addEventListener("click", dockerNewMapping);
-  showDockerTab("stream");
-  refreshDockerNav();
   $("#protocol").addEventListener("change", onProtocolChange);
   $("#listen_port").addEventListener("input", onListenPortChange);
   $$('input[name="transport"]').forEach((r) => r.addEventListener("change", onTransportChange));
