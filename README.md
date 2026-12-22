@@ -156,7 +156,7 @@ per‑mapping retention). Live tail plus a **time‑range search** across the li
 file *and* rotated archives — "what hit this mapping two days ago at 15:40?".
 
 **🧭 Interfaces & sub‑interfaces**
-Auto‑detected physical / VLAN interfaces; optional managed **macvlan / ipvlan
+Auto‑detected physical / VLAN interfaces, or **All addresses (`0.0.0.0`)** to listen everywhere; optional managed **macvlan / ipvlan
 sub‑interfaces** with their own MAC + IP (static or DHCP), inside an 802.1Q
 VLAN if you like.
 
@@ -505,7 +505,7 @@ the same admin / creator / viewer roles as the dashboard (`viewer` is read‑onl
 and gets `403` on any write). **Interactive docs:** open **`/api/docs`** on your
 instance (Swagger UI, generated from the live route table — every endpoint, its
 roles, form fields and query parameters, with *Try it out* against your own
-session); the raw spec is at `/api/openapi.json`.
+session); the raw spec is at `/api/openapi.json`. To call the API without a browser session, create a key on the **Users** page and send it as `X-API-Key: <key>` (or `Authorization: Bearer <key>`); it acts with its owner's role.
 
 <details>
 <summary>Full endpoint reference</summary>
@@ -536,6 +536,7 @@ session); the raw spec is at `/api/openapi.json`.
 | `GET`·`POST`·`DELETE` | `/api/backups[/*]` | admin | Snapshots, download, restore, schedule. |
 | `POST` | `/api/reapply` | admin | Re‑provision every stored mapping. |
 | `GET`·`POST`·`DELETE` | `/api/users[/<username>]` | admin | List / create / remove users. |
+| `GET`·`POST`·`DELETE` | `/api/api-keys[/<id>]` | admin | List / create (secret shown once) / revoke API keys. |
 | `POST` | `/api/account/password` | any | Change your own password. |
 | `GET`·`POST` | `/api/waf/{status,install,mode,settings,bind,unbind,apps}` | admin | Manage the WAF. |
 | `GET` | `/api/activity` | admin | Audit log (logins, mapping/user changes). |

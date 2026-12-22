@@ -16,11 +16,16 @@ Roles:
               certs, forward proxies, docker) but can change nothing except
               their own password. No tools, no export.
 """
+import calendar
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import tempfile
 import threading
+import time
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -153,4 +158,120 @@ def delete_user(username):
                 raise AuthError("Cannot delete the last admin account.")
         del data[username]
         _write(data)
+    # A removed account must not keep working through its API keys.
+    revoke_keys_for(username)
+    return True
+
+
+# --------------------------------------------------------------------------
+# API keys
+#
+# A key authenticates as its owner (same role, evaluated on every request) via
+# the `X-API-Key` header or `Authorization: Bearer <key>`. Only a SHA-256 of
+# the key is stored — the plaintext is shown once at creation. Keys are long
+# random tokens, so a plain hash is enough (no need for a slow KDF).
+# --------------------------------------------------------------------------
+KEY_PREFIX = "spl_"
+_KEYS_FILE = os.path.join(config.DATA_DIR, "api_keys.json")
+_NAME_RE = re.compile(r"^[A-Za-z0-9 _.\-]{1,40}$")
+_LAST_USED_GRANULARITY = 60   # seconds; avoids a disk write on every request
+
+
+def _read_keys():
+    try:
+        with open(_KEYS_FILE, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _write_keys(data):
+    os.makedirs(config.DATA_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=config.DATA_DIR, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, _KEYS_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _hash_key(key):
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _public_key(kid, rec):
+    return {"id": kid, "name": rec["name"], "owner": rec["owner"], "prefix": rec["prefix"],
+            "created": rec["created"], "last_used": rec.get("last_used")}
+
+
+def _stamp(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def create_api_key(owner, name):
+    """Create a key for `owner`. Returns (public_record, plaintext_key)."""
+    name = (name or "").strip()
+    if not _NAME_RE.match(name):
+        raise AuthError("Key name must be 1–40 characters: letters, digits, spaces, _ . -")
+    with _lock:
+        if owner not in _read():
+            raise AuthError("No such user.")
+        keys = _read_keys()
+        if len(keys) >= 100:
+            raise AuthError("Too many API keys; revoke some first.")
+        key = KEY_PREFIX + secrets.token_urlsafe(32)
+        kid = secrets.token_hex(4)
+        rec = {"name": name, "owner": owner, "hash": _hash_key(key),
+               "prefix": key[:len(KEY_PREFIX) + 4], "created": _stamp(time.time())}
+        keys[kid] = rec
+        _write_keys(keys)
+    return _public_key(kid, rec), key
+
+
+def list_api_keys():
+    with _lock:
+        return [_public_key(k, r) for k, r in sorted(_read_keys().items(), key=lambda kv: kv[1]["created"])]
+
+
+def revoke_api_key(kid):
+    with _lock:
+        keys = _read_keys()
+        if kid not in keys:
+            return False
+        del keys[kid]
+        _write_keys(keys)
         return True
+
+
+def revoke_keys_for(username):
+    with _lock:
+        keys = _read_keys()
+        drop = [k for k, r in keys.items() if r["owner"] == username]
+        for k in drop:
+            del keys[k]
+        if drop:
+            _write_keys(keys)
+
+
+def verify_api_key(key):
+    """Return the owner's public user dict for a valid key, else None."""
+    if not key or not key.startswith(KEY_PREFIX):
+        return None
+    digest = _hash_key(key)
+    with _lock:
+        keys = _read_keys()
+        for kid, rec in keys.items():
+            if hmac.compare_digest(rec["hash"], digest):
+                user = _read().get(rec["owner"])
+                if not user:
+                    return None
+                now = time.time()
+                last = rec.get("last_used")
+                if not last or now - calendar.timegm(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ")) > _LAST_USED_GRANULARITY:
+                    rec["last_used"] = _stamp(now)
+                    _write_keys(keys)
+                return _public(rec["owner"], user)
+    return None

@@ -20,7 +20,7 @@
   <div class="sp-head">
     <img src="/static/logo.svg" alt="">
     <strong>Splitter API</strong>
-    <span style="color:#94a3b8">— every call uses your current dashboard session, so "Try it out" works right here.</span>
+    <span style="color:#94a3b8">— calls use your dashboard session automatically; to call from elsewhere, create a key on the Users page and paste it under Authorize.</span>
     <a href="/">← Back to the dashboard</a>
   </div>
   <div id="swagger-ui"></div>
@@ -34,6 +34,7 @@
       defaultModelsExpandDepth: 0,
       displayRequestDuration: true,
       tryItOutEnabled: false,
+      persistAuthorization: true,
       requestInterceptor: (req) => { req.credentials = "same-origin"; return req; },
     });
   </script>

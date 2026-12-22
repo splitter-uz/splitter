@@ -262,3 +262,7 @@ def as_dict():
         "simulate": SIMULATE,
         "letsencrypt_staging_default": LETSENCRYPT_STAGING_DEFAULT,
     }
+
+
+# Pseudo-address meaning "listen on every local IPv4 address" (nginx `listen 0.0.0.0:port`).
+ALL_ADDRS = "0.0.0.0"

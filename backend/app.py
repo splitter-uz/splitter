@@ -16,6 +16,7 @@ import uuid
 from functools import wraps
 
 from flask import (
+    g,
     Flask, Response, jsonify, redirect, render_template, request, session,
 )
 
@@ -399,12 +400,33 @@ _PUBLIC_ENDPOINTS = {
 }
 
 
+def _api_key_from_request():
+    key = request.headers.get("X-API-Key")
+    if not key:
+        h = request.headers.get("Authorization", "")
+        if h[:7].lower() == "bearer ":
+            key = h[7:].strip()
+    return key or None
+
+
+def _current_user():
+    """The logged-in user: the browser session, else a valid API key."""
+    user = session.get("user")
+    if user:
+        return user
+    if not hasattr(g, "api_user"):
+        key = _api_key_from_request()
+        g.api_user = auth.verify_api_key(key) if key else None
+        g.via_api_key = bool(g.api_user)
+    return g.api_user
+
+
 @app.before_request
 def _require_login():
     ep = request.endpoint
     if ep is None or ep in _PUBLIC_ENDPOINTS:
         return
-    if not session.get("user"):
+    if not _current_user():
         # /api/docs is an HTML page (Swagger UI), so send a browser to the
         # login page like any other page; real API calls get a JSON 401.
         if request.path.startswith("/api/") and ep != "api_docs":
@@ -422,7 +444,7 @@ def require_role(*roles):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            user = session.get("user")
+            user = _current_user()
             if not user:
                 return _err("Authentication required.", code=401)
             if roles and user.get("role") not in roles:
@@ -446,7 +468,7 @@ def _err(message, code=400, steps=None):
 
 def _audit(action, target=None, detail=None, user=None, role=None):
     """Record an audit entry, defaulting actor to the current session user."""
-    u = session.get("user") or {}
+    u = _current_user() or {}
     activity.record(
         user=user or u.get("username"),
         role=role or u.get("role"),
@@ -491,8 +513,8 @@ def auth_status():
     return jsonify({
         "ok": True,
         "needs_setup": not auth.any_users(),
-        "authenticated": bool(session.get("user")),
-        "user": session.get("user"),
+        "authenticated": bool(_current_user()),
+        "user": _current_user(),
     })
 
 
@@ -596,7 +618,7 @@ def update_user_api(username):
 @app.delete("/api/users/<username>")
 @require_role("admin")
 def delete_user_api(username):
-    if username == session["user"]["username"]:
+    if username == _current_user()["username"]:
         return _err("You cannot delete your own account.")
     try:
         removed = auth.delete_user(username)
@@ -608,11 +630,38 @@ def delete_user_api(username):
     return jsonify({"ok": True})
 
 
+@app.get("/api/api-keys")
+@require_role("admin")
+def list_api_keys_api():
+    return jsonify({"ok": True, "keys": auth.list_api_keys()})
+
+
+@app.post("/api/api-keys")
+@require_role("admin")
+def create_api_key_api():
+    """Admin: create a key that authenticates as the calling admin. The plaintext is returned once."""
+    try:
+        rec, key = auth.create_api_key(_current_user()["username"], request.form.get("name"))
+    except auth.AuthError as exc:
+        return _err(str(exc))
+    _audit("apikey.create", target=rec["name"], detail=f"id={rec['id']}")
+    return jsonify({"ok": True, "key": key, "record": rec})
+
+
+@app.delete("/api/api-keys/<kid>")
+@require_role("admin")
+def revoke_api_key_api(kid):
+    if not auth.revoke_api_key(kid):
+        return _err("No such API key.", code=404)
+    _audit("apikey.revoke", target=kid)
+    return jsonify({"ok": True})
+
+
 @app.post("/api/account/password")
 @require_role(*ANY_ROLE)
 def change_own_password():
     """Any logged-in user may change their own password."""
-    me = session["user"]["username"]
+    me = _current_user()["username"]
     if not auth.verify(me, request.form.get("current_password")):
         return _err("Current password is incorrect.", code=403)
     try:
@@ -891,6 +940,7 @@ def _local_bind_ips():
     ips = {a["ip"] for i in net_detect.list_interfaces(include_virtual=True)
            for a in (i.get("addresses") or []) if a.get("ip")}
     ips.update(s["bind_ip"] for s in storage.subiface_list() if s.get("bind_ip"))
+    ips.add(config.ALL_ADDRS)   # explicit "all addresses" choice
     return ips
 
 
@@ -1509,7 +1559,11 @@ def mapping_traffic():
             traffic[key] = {"connections": None, "udp": True}
             continue
         ip = m.get("bind_ip")
-        n = (counts or {}).get(f"{ip}:{port}", 0) if ip else 0
+        if ip == config.ALL_ADDRS:
+            # Wildcard listener: established sockets carry the real local IP.
+            n = sum(c for a, c in (counts or {}).items() if a.endswith(f":{port}"))
+        else:
+            n = (counts or {}).get(f"{ip}:{port}", 0) if ip else 0
         traffic[key] = {"connections": n}
     return jsonify({"ok": True, "traffic": traffic, "available": counts is not None})
 
@@ -1815,9 +1869,12 @@ def create_mapping():
         domain = clean_domain(form.get("domain"))
         # In managed mode the parent comes from the selected sub-interface, so the
         # form needn't send a (valid) interface; resolve it below from the record.
-        interface = None if subiface_enabled else clean_interface(
+        # "0.0.0.0" is the "all addresses" choice: it isn't an interface, so the
+        # recorded parent falls back to the default NIC.
+        wildcard = ((form.get("subiface") if subiface_enabled else form.get("interface")) or "").strip() == config.ALL_ADDRS
+        interface = None if subiface_enabled else (config.NIC if wildcard else clean_interface(
             form.get("interface") or config.NIC,
-            allowed=allowed_ifaces or None)
+            allowed=allowed_ifaces or None))
         lb = _parse_lb(form)               # backend pool + LB method/options/timeouts
         rate = _parse_rate(form)           # optional rate limiting
         healthcfg = _parse_health(form)    # optional HTTP health check
@@ -1864,7 +1921,12 @@ def create_mapping():
     # "managed" = an IP owned by a sub-interface from the Sub-interfaces page.
     bind_subiface = None
     bind_kind = "direct"
-    if not subiface_enabled:
+    if wildcard:
+        # Listen on every local IPv4 address: nothing to resolve or provision.
+        interface = interface or config.NIC
+        bind_ip = config.ALL_ADDRS
+        alloc_method, vlan_id, mac = "static", None, None
+    elif not subiface_enabled:
         # Direct bind to the chosen physical interface's existing primary IP.
         sel = net_detect.find(interface)
         addrs = (sel or {}).get("addresses") or []
@@ -3097,6 +3159,8 @@ def preview_conf():
     except ValidationError as exc:
         return _err(str(exc))
     bind_ip = (form.get("bind_ip") or "").strip() or None
+    if config.ALL_ADDRS in ((form.get("interface") or "").strip(), (form.get("subiface") or "").strip()):
+        bind_ip = config.ALL_ADDRS
     try:
         listen_port = clean_port(form.get("listen_port"), config.LISTEN_PORT)
     except ValidationError as exc:
