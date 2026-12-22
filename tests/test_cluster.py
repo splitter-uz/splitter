@@ -155,30 +155,53 @@ class Expose(unittest.TestCase):
     def setUp(self): self.mode, cluster.MODE = cluster.MODE, "swarm"
     def tearDown(self): cluster.MODE = self.mode
 
-    PUB = expose.published([{"Protocol": pr, "TargetPort": t, "PublishedPort": p} for pr, t, p in
-                            [("tcp", 80, 80), ("tcp", 443, 8443), ("tcp", config.PORT, 8088), ("udp", 30000, 30000)] + [("tcp", n, n) for n in range(30000, 30003)]])
+    BASE = {("tcp", 80, 80), ("tcp", config.PORT, config.PORT)}
 
-    def pick(self, new, *others): return expose.pick_listen({"expose": "nodeport", **new}, list(others), self.PUB)
+    def plan(self, *maps, taken=None): return expose.plan_ports([{"expose": "nodeport", **x} for x in maps], self.BASE, taken or {})
 
-    def test_swarm_ports(self):
-        self.assertIsNone(self.pick(m("a", 30001)), "already published")
-        self.assertIsNone(self.pick(m("a", 443)))
-        self.assertEqual(self.pick(m("db", 5432)), 30002)
-        self.assertEqual(self.pick(m("db2", 5433), m("db", 5432, extra_listen=30002)), 30001)
-        self.assertEqual(self.pick(m("db", 5432, extra_listen=30000)), 30000, "an edit keeps its node port")
-        self.assertEqual(self.pick(m("db", 5432, node_port=30001)), 30001)
-        self.assertEqual(self.pick(m("db", 5432, node_port=8443)), 443, "published under another number")
-        self.assertEqual(self.pick(m("u", 53, transport="udp"), m("t", 30000)), 30000, "UDP and TCP are separate")
-        for new, others in ((m("a", 30001), [m("db", 5432, extra_listen=30001)]), (m("a", 5432, node_port=31000), []),
-                            (m("a", 5432, node_port=30001), [m("b", 30001)]), (m("a", 5432, expose="internal"), [m("b", 5432)]),
-                            (m("a", 30001, expose="internal"), []), (m("a", 1), [m(str(n), n) for n in range(30000, 30003)])):
-            with self.assertRaises(ValueError, msg=new): self.pick(new, *others)
+    def test_swarm_publishes_only_what_mappings_use(self):
+        self.assertEqual(self.plan(), (set(), {}))
+        want, err = self.plan(m("a", 443, waf_bound=True), m("b", 443, waf_bound=True), m("c", 80), m("d", 53, transport="udp"),
+                              m("e", 5432, node_port=15432), m("i", 6379, expose="internal"))
+        self.assertEqual(want, {("tcp", 443, 443), ("udp", 53, 53), ("tcp", 5432, 15432)}); self.assertEqual(err, {})
+        label = "tcp/443:443,udp/53:53,tcp/5432:15432"; self.assertEqual(expose._parse_label(label), want)
 
-    def test_swarm_http_mappings_share_the_node_port(self):
-        a = m("a", 8081, waf_bound=True, extra_listen=30002)
-        self.assertEqual(self.pick(m("b", 8081, waf_bound=True), a), 30002)
-        self.assertEqual(self.pick(m("c", 8082, waf_bound=True), a), 30001)
-        with self.assertRaises(ValueError): self.pick(m("s", 8081), a)
+    def test_swarm_port_conflicts(self):
+        for bad, taken in ((m("s", 22), None), (m("s", 2222, node_port=22), None), (m("s", 7946, transport="udp"), None),
+                           (m("s", 81, node_port=80), None), (m("s", 80, expose="internal"), None),
+                           (m("s", 9000), {("tcp", 9000): "service web"}), (m("s", 1, expose="loadbalancer"), None)):
+            want, err = self.plan(m("ok", 5000), bad, taken=taken)
+            self.assertEqual(want, {("tcp", 5000, 5000)}, bad); self.assertEqual(len(err), 1, bad)
+        want, err = self.plan(m("a", 1000, node_port=7000), m("b", 2000, node_port=7000))
+        self.assertEqual((len(want), list(err)), (1, ["b:2000"]))
+
+    def test_swarm_update_keeps_the_stacks_ports_and_settles_first(self):
+        mine = {"Protocol": "tcp", "TargetPort": 80, "PublishedPort": 80, "PublishMode": "host"}
+        svc = {"ID": "me", "Version": {"Index": 7}, "Spec": {"Name": "s", "Labels": {"x": "y"}, "EndpointSpec": {"Ports": [mine]},
+               "UpdateConfig": {"Order": "start-first", "Delay": 5}}}
+        sent = []
+        class St:
+            service, service_id = "s", "me"
+            def request(self, method, path, body): sent.append((path, body)); svc["Spec"] = body
+        saved = expose.docker_detect._api_get, cluster.store, expose.SETTLE
+        expose.docker_detect._api_get = lambda p: [svc] if p == "/services" else svc
+        cluster.store, expose.SETTLE = (lambda: St()), 0
+        try:
+            a, b = m("a", 443, expose="nodeport"), m("b", 5432, expose="nodeport")
+            expose._sync_swarm([a]); st = expose._sync_swarm([a, b]); self.assertEqual(sent, [], "waits for edits to settle")
+            self.assertIn("opening", st["b:5432"]["note"])
+            expose._sync_swarm([a, b]); path, spec = sent[0]
+            self.assertIn("version=7", path); self.assertEqual(spec["EndpointSpec"]["Ports"][0], mine)
+            self.assertEqual([p["PublishedPort"] for p in spec["EndpointSpec"]["Ports"]], [80, 443, 5432])
+            self.assertEqual(spec["UpdateConfig"], {"Order": "stop-first", "Delay": 5, "Parallelism": 0, "FailureAction": "pause"}); self.assertEqual(spec["Labels"]["x"], "y")
+            svc["UpdateStatus"] = {"State": "updating"}; expose._sync_swarm([a, b]); self.assertEqual(len(sent), 1)
+            svc["UpdateStatus"] = {"State": "completed"}; expose._sync_swarm([a, b])
+            self.assertEqual(svc["Spec"]["UpdateConfig"], {"Order": "start-first", "Delay": 5}, "the stack's settings are back"); sent.pop()
+            st = expose._sync_swarm([a, b]); self.assertEqual((len(sent), st["a:443"]["address"], st["a:443"]["note"]), (1, "<node>:443", None))
+            svc["UpdateStatus"] = {"State": "updating"}; [expose._sync_swarm([a]) for _ in range(3)]; self.assertEqual(len(sent), 1, "never during a rollout")
+            svc["UpdateStatus"] = {"State": "completed"}; expose._sync_swarm([a]); self.assertEqual(len(svc["Spec"]["EndpointSpec"]["Ports"]), 2, "closed again")
+        finally:
+            expose.docker_detect._api_get, cluster.store, expose.SETTLE = saved; expose._settling["want"] = None
 
     def test_failed_apply_restores_the_previous_config(self):
         import nginx_manager as nm
@@ -216,11 +239,6 @@ class Expose(unittest.TestCase):
             nm._nginx_t, nm.HOSTS_FILE, nm._resolves, nm.reload_nginx = saved[:4]
             os.environ.pop("SPLITTER_CLUSTER", None)
             if saved[4]: os.environ["SPLITTER_CLUSTER"] = saved[4]
-
-    def test_second_listen_is_rendered(self):
-        import nginx_manager as nm
-        conf = nm.render_conf(m("db", 5432, bind_ip="0.0.0.0", extra_listen=30002, backends=[{"server": "10.0.0.1:1"}]))
-        self.assertIn("listen 0.0.0.0:5432;", conf); self.assertIn("listen 0.0.0.0:30002;", conf)
 
     def test_validation(self):
         with self.assertRaises(ValueError): expose.validate("loadbalancer", "", "", 443)

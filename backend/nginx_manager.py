@@ -686,12 +686,6 @@ def log_format_lines(mapping, fmt_name, context, default_lines):
     return out
 
 
-def _listen(mapping, bind_ip, port, flags=""):
-    """`listen` line(s). In a Swarm cluster a mapping can have a second, published port."""
-    ports = [port] + [p for p in [mapping.get("extra_listen")] if p and p != port]
-    return [f"    listen {bind_ip}:{p}{flags};" for p in ports]
-
-
 def render_conf(mapping):
     mapping = snippets.resolve(mapping)   # selected snippets => plain fields
     backends = _apply_failover(mapping, _normalize_backends(mapping))
@@ -788,7 +782,7 @@ def render_conf(mapping):
         key_path = os.path.join(config.SSL_DIR, f"{cert_domain}.key")
         if cert_domain != mapping["domain"]:
             lines.append(f"    # certificate shared from {cert_domain}")
-        lines += _listen(mapping, bind_ip, port, f" ssl")
+        lines.append(f"    listen {bind_ip}:{port} ssl;")
         lines.append(f"    ssl_certificate     {cert_path};")
         lines.append(f"    ssl_certificate_key {key_path};")
         lines.append(f"    proxy_pass {name};")
@@ -798,7 +792,7 @@ def render_conf(mapping):
     else:
         # Plain Layer-4 passthrough: forward the raw TCP/TLS stream (or UDP
         # datagrams) untouched; the backend terminates TLS.
-        lines += _listen(mapping, bind_ip, port, f"{' udp' if is_udp else ''}")
+        lines.append(f"    listen {bind_ip}:{port}{' udp' if is_udp else ''};")
         if ssl_preread:
             lines.append("    ssl_preread on;")
         lines.append(f"    proxy_pass ${sni_var};" if sni_guard
@@ -1174,7 +1168,7 @@ def render_http_conf(mapping):
         # ships on Debian bookworm, where the modern directive is an unknown-
         # directive `nginx -t` failure.
         http2_flag = " http2" if mapping.get("http2", True) else ""
-        lines += _listen(mapping, bind_ip, port, f" ssl{http2_flag}")
+        lines.append(f"    listen {bind_ip}:{port} ssl{http2_flag};")
         lines.append(f"    server_name {mapping['domain']};")
         if cert_domain != mapping["domain"]:
             lines.append(f"    # certificate shared from {cert_domain}")
@@ -1183,7 +1177,7 @@ def render_http_conf(mapping):
         lines.append("    ssl_protocols       TLSv1.2 TLSv1.3;")
     else:
         # Plain HTTP app — inspect directly, no TLS to terminate.
-        lines += _listen(mapping, bind_ip, port)
+        lines.append(f"    listen {bind_ip}:{port};")
         lines.append(f"    server_name {mapping['domain']};")
     lines.append("")
     lines.append("    modsecurity on;")

@@ -2288,10 +2288,9 @@ def create_mapping():
         "updated": _now(),
     }
     if exposure:
-        mapping.update(expose=exposure[0], node_port=exposure[1], lb_ip=exposure[2],
-                       extra_listen=(existing or {}).get("extra_listen"))
+        mapping.update(expose=exposure[0], node_port=exposure[1], lb_ip=exposure[2])
         try:
-            expose.assign(mapping)
+            expose.check(mapping)
         except ValueError as exc:
             return _err(str(exc))
     mapping.update(lb)   # backends, lb_method, hash_*, random_two, proxy_* timeouts
@@ -3186,7 +3185,7 @@ def _clusterise_mappings():
             why = f"port {port} is already used by {taken[key]['domain']}"
         if m.get("enabled", True) and not why:
             try:
-                expose.assign(m)
+                expose.check(m)
             except ValueError as exc:
                 why = str(exc)
         if m.get("enabled", True):
